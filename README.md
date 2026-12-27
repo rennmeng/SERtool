@@ -19,7 +19,7 @@ cd SERtool
 pip install -r requirements.txt
 ```
 
-Requirements: Python 3.8 or higher, with numpy, openpyxl, biopython and tqdm (see `requirements.txt`). The `nmdfs` subcommand additionally needs `pyfaidx`.
+Requirements: Python 3.8 or higher. `pip install -r requirements.txt` installs all dependencies (numpy, openpyxl, biopython, tqdm, pyfaidx).
 
 Any Python ≥ 3.8 produces identical results, with no difference in commands or output: on Linux x86-64 with Python 3.8 a compiled scan kernel shipped in `scripts/` is used automatically, otherwise a numpy kernel; the engine in use is reported at the start of each run.
 
@@ -202,9 +202,9 @@ We generated a dataset of HGVS frameshift sequences and developed a web-based to
 
 ## About
 
-https://www.sertool.net · https://bio.tools/sertool
-
-Contact: rennmeng@smail.nju.edu.cn
+- Website: https://www.sertool.net
+- bio.tools: https://bio.tools/sertool
+- Contact: rennmeng@smail.nju.edu.cn
 
 ## License
 
