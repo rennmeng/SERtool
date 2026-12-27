@@ -1,0 +1,17 @@
+[package]
+name = "ser_tool"
+version = "2.3.2"
+edition = "2021"
+description = "Optional compiled accelerator for SERtool (prefix-sum scanning, multithreaded)"
+
+[lib]
+name = "ser_tool"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.21", features = ["extension-module"] }
+rayon = "1.10"
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,14 @@
+# HGVS example list for the nmdframeshift pipeline (one per line).
+# Lines starting with '#' are comments.
+# All except the last are literature variants that resolve via Ensembl REST.
+
+# BRCA1 founder frameshift
+NM_007294.4:c.5266dup
+# BRCA2 founder frameshift
+NM_000059.4:c.5946del
+# CFTR F508del (in-frame 3-bp deletion)
+NM_000492.3:c.1521_1523delCTT
+# TP53 R248Q missense
+NM_000546.5:c.743G>A
+# CDK11B placeholder - replace with your variant of interest
+NM_033486.3:c.1521G>T
