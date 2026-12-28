@@ -18,7 +18,9 @@ keep the numpy kernel. All three kernels return identical hits.
 """
 
 import argparse
+import math
 import os
+import re
 import sys
 import time
 from functools import partial
@@ -27,8 +29,9 @@ from typing import Dict, List
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scripts.ser_common import (Hit, cprint, load_sequences, matches_pattern,
-                                parse_points, run_task, setup_logger)
+from scripts.ser_common import (Hit, calculate_k_b, cprint, load_sequences,
+                                matches_pattern, parse_points, run_task,
+                                setup_logger)
 
 import uuid
 from importlib.machinery import EXTENSION_SUFFIXES
@@ -147,26 +150,6 @@ def _init_chunk(chunk: List, step: int) -> Dict:
             'seqs': dict(chunk), 'n': len(buf)}
 
 
-def _build_entry(sequences: Dict[str, str], step: int) -> Dict:
-    """Split an ASCII dataset into chunks (non-ASCII handled separately)."""
-    chunks, cur, clen = [], [], 0
-    nonascii = []
-    for name, s in sequences.items():
-        if not s.isascii():
-            # byte semantics differ from character semantics here; such
-            # sequences are scanned with the reference kernel instead
-            nonascii.append((name, s))
-            continue
-        cur.append((name, s))
-        clen += len(s) + step + 2
-        if clen >= _CHUNK_TARGET:
-            chunks.append(_init_chunk(cur, step))
-            cur, clen = [], 0
-    if cur:
-        chunks.append(_init_chunk(cur, step))
-    return {'chunks': chunks, 'nonascii': nonascii}
-
-
 def _scan_chunk(entry: Dict, words: List[str],
                 window_size: int, min_hit: int, step: int) -> List[Hit]:
     """Vectorized prefix-sum scan over one chunk for a single config.
@@ -182,10 +165,13 @@ def _scan_chunk(entry: Dict, words: List[str],
     if nW <= 0:
         return []
 
-    per_word = []
+    total = _np.zeros(nW, dtype=_np.int32)
     for word in words:
         Lw = len(word)
-        if n_buf < Lw:
+        # a word longer than the window can never match; keeping it would
+        # make the prefix-sum slice negative and crash. An empty word would
+        # match at every position. Both are skipped, as in the Rust kernel.
+        if Lw == 0 or Lw > window_size or n_buf < Lw:
             continue
         ok = _np.ones(n_buf - Lw + 1, dtype=bool)
         for t, c in enumerate(word):
@@ -193,12 +179,10 @@ def _scan_chunk(entry: Dict, words: List[str],
                 ok &= (buf[t:] == ord(c))[:ok.size]
         cs = _np.zeros(ok.size + 1, dtype=_np.int32)
         _np.cumsum(ok, dtype=_np.int32, out=cs[1:])
-        per_word.append((Lw, cs))
-
-    total = _np.zeros(nW, dtype=_np.int32)
-    for Lw, cs in per_word:
         K = window_size - Lw + 1
         total += cs[K:K + nW] - cs[:nW]
+        # the prefix-sum array is released here, so only one word's array
+        # is alive at a time (matters for many-word tasks on large chunks)
     valid = (entry['cs_pad'][window_size:window_size + nW]
              - entry['cs_pad'][:nW]) == 0
     mask = (total >= min_hit) & valid
@@ -248,24 +232,52 @@ def _scan_numpy(sequences: Dict[str, str], words: List[str],
     return hits
 
 
-_RUST_STATE = {'token': None, 'nonascii': []}
+_RUST_STATE = {'token': None, 'nonascii': [], 'sequences': None,
+               'total': -1, 'step': None, 'words': None}
 
 
 def _scan_rust(sequences: Dict[str, str], words: List[str],
                window_size: int, min_hit: int, slide_step: int) -> List[Hit]:
     """Compiled-accelerator path (optional ser_tool module).
 
-    Prepares the dataset once (first call), then each (window, threshold)
-    config scans the prepared chunks in parallel. Non-ASCII sequences keep
-    the reference kernel with character semantics.
+    Prepares the dataset once per sequences dict, then each (window,
+    threshold) config scans the prepared chunks in parallel. A different
+    sequences dict (or changed size) triggers a fresh prepare_dataset; the
+    previous dataset is released with forget_dataset. Non-ASCII sequences
+    keep the reference kernel with character semantics.
     """
-    if _RUST_STATE['token'] is None:
+    total = sum(len(s) for s in sequences.values())
+    step = max(1, slide_step)
+    if (_RUST_STATE['token'] is None
+            or _RUST_STATE['sequences'] is not sequences
+            or _RUST_STATE['total'] != total
+            or _RUST_STATE['step'] != step):
+        old = _RUST_STATE['token']
+        if old is not None and hasattr(_rust, 'forget_dataset'):
+            try:
+                _rust.forget_dataset(old)
+            except Exception:
+                pass
         ascii_seqs = {n: s for n, s in sequences.items() if s.isascii()}
         _RUST_STATE['nonascii'] = [(n, s) for n, s in sequences.items()
                                    if not s.isascii()]
         token = uuid.uuid4().hex
         _rust.prepare_dataset(token, ascii_seqs, max(1, slide_step))
         _RUST_STATE['token'] = token
+        _RUST_STATE['sequences'] = sequences
+        _RUST_STATE['total'] = total
+        _RUST_STATE['step'] = step
+        _RUST_STATE['words'] = None
+    word_sig = tuple(words)
+    if _RUST_STATE['words'] != word_sig:
+        # a new word set: drop the per-word prefix-sum caches of the old
+        # task so repeated single-letter tasks do not accumulate memory
+        if hasattr(_rust, 'clear_word_cache'):
+            try:
+                _rust.clear_word_cache(_RUST_STATE['token'])
+            except Exception:
+                pass
+        _RUST_STATE['words'] = word_sig
     hits = list(_rust.scan_config(_RUST_STATE['token'], list(words),
                                   window_size, min_hit, max(1, slide_step)))
     for name, s in _RUST_STATE['nonascii']:
@@ -287,6 +299,9 @@ def scan_sequences_batch(sequences: Dict[str, str],
     (ASCII sequences), and the plain-Python kernel otherwise. Note that
     slide_step > 1 skips window positions and may miss short motifs.
     """
+    # all kernels align their sampled positions to the same offset, so the
+    # compiled accelerator serves every stride (verified against numpy and
+    # pure Python for step 1..5)
     if _rust is not None and hasattr(_rust, 'prepare_dataset'):
         return _scan_rust(sequences, words, window_size, min_hit, slide_step)
     if _np is None:
@@ -326,16 +341,16 @@ def main(argv=None):
                         help="Sliding stride: how many residues the window moves right")
     parser.add_argument('--wstep', type=int, default=1,
                         help="Step size for window size increment")
-    parser.add_argument('--output', type=str, default='./Result',
-                        help="Output directory")
+    parser.add_argument('--output', type=str, default='./Result/scan',
+                        help="Output directory (default: ./Result/scan)")
     parser.add_argument('--point', nargs='+', type=int,
                         help="Calibration points: H1 W1 [H2 W2] for formula, "
                              "or H-W pairs for fix (formula/fix modes only)")
     parser.add_argument('--score', type=float, default=None,
-                        help="Score mode offset S (same as --mode score S): threshold model "
-                             "window = 2*L*hit + S (L = pattern length; "
-                             "default: 10). Positive S is more permissive "
-                             "than the zero-score line, negative is stricter")
+                        help="Score mode threshold S (same as --mode score S): threshold model "
+                             "window = 2*L*hit - S (L = pattern length; "
+                             "default: 10). Higher S is stricter; negative S is "
+                             "more permissive than the zero-score line")
     parser.add_argument('--ratio', type=float, default=None,
                         help="Proportion mode ratio N (same as --mode proportion N), "
                              "0 < N <= 1: threshold model "
@@ -345,7 +360,7 @@ def main(argv=None):
     parser.add_argument('--mode', nargs='+', default=['formula'],
                         metavar=('STR', 'N'),
                         help="Scanning mode: formula (default), fix, or score N / "
-                             "proportion N with the score offset or proportion "
+                             "proportion N with the score threshold or proportion "
                              "ratio given directly after the mode")
 
     args = parser.parse_args(argv)
@@ -382,8 +397,19 @@ def main(argv=None):
         points = parse_points(args.mode, args.point)
     except ValueError as e:
         sys.exit(f"Error: {e}")
+    if args.mode == 'formula':
+        # validate the calibration points up front so a bad model (e.g. a
+        # negative slope) fails with a clean error, not inside the scan
+        try:
+            calculate_k_b(points[0], points[1],
+                          points[2] if len(points) == 4 else None,
+                          points[3] if len(points) == 4 else None)
+        except ValueError as e:
+            sys.exit(f"Error: {e}")
     if args.mode == 'score':
         mode_value = args.score if args.score is not None else 10.0
+        if not math.isfinite(mode_value):
+            sys.exit("Error: the score threshold must be a finite number")
     elif args.mode == 'proportion':
         mode_value = args.ratio if args.ratio is not None else 1.0
         if not 0 < mode_value <= 1:
@@ -419,14 +445,19 @@ def main(argv=None):
     logger.info("FULL PROCESS STARTED (SERtool)")
     logger.info(f"Input: {args.input}")
     logger.info(f"Tasks: {args.tasks}")
-    logger.info(f"Window Range: {start}-{end} "
-                f"(wstep={args.wstep}, slide step={args.step})")
-    value_info = (f"offset S={mode_value}" if args.mode == 'score'
+    if args.mode == 'fix':
+        logger.info("Window Range: from --point pairs (fix mode; "
+                    "--start/--end ignored)")
+    else:
+        logger.info(f"Window Range: {start}-{end} "
+                    f"(wstep={args.wstep}, slide step={args.step})")
+    value_info = (f"score threshold S={mode_value}" if args.mode == 'score'
                   else f"ratio N={mode_value}" if args.mode == 'proportion'
                   else f"Points: {points}")
     logger.info(f"Mode: {args.mode}, {value_info}")
     logger.info(f"Output Directory: {args.output}")
-    if _rust is not None:
+    use_rust = _rust is not None
+    if use_rust:
         engine = f"Rust kernel ({os.path.basename(_rust.__file__)})"
     elif _np is not None:
         found = ', '.join(_kernel_names())
@@ -440,7 +471,7 @@ def main(argv=None):
     if args.point is None and args.mode == 'formula':
         logger.warning(f"Using default calibration points: {points}")
     if args.score is None and args.mode == 'score':
-        logger.warning(f"Using default score offset: {mode_value}")
+        logger.warning(f"Using default score threshold: {mode_value}")
     if args.ratio is None and args.mode == 'proportion':
         logger.warning(f"Using default proportion factor: {mode_value}")
     if args.step > 1:
@@ -448,16 +479,37 @@ def main(argv=None):
                        "short motifs may be missed")
 
     tasks = [t.strip() for t in args.tasks.split(',') if t.strip()]
+    if not tasks:
+        sys.exit("Error: no valid PATTERN given")
+    for task in tasks:
+        ws = list(dict.fromkeys(
+            w.strip() for w in task.split('-') if w.strip()))
+        if not ws:
+            sys.exit(f"Error: no valid pattern in task '{task}'")
+        bad = [w for w in ws if not re.fullmatch(r'[A-Za-z.]+', w)]
+        if bad:
+            sys.exit("Error: pattern words may contain only ASCII letters and "
+                     f"'.' wildcards (use '-' between equivalent words): {task}")
+        if len({len(w) for w in ws}) > 1:
+            sys.exit("Error: all words in a task must have the same length: "
+                     f"{task}")
     cprint(f"\nStarting {len(tasks)} task(s)...", 'warn')
-    sequences = load_sequences(args.input, logger)
+    try:
+        sequences = load_sequences(args.input, logger)
+    except ValueError as e:
+        sys.exit(f"Error: {e}")
     scan = partial(scan_sequences_batch, sequences, slide_step=args.step)
 
     results = []
     for task in tasks:
         logger.info("\n" + "-" * 50)
-        results.append(run_task(sequences, task, start, end, args.wstep,
-                                args.mode, points, args.output, args.input,
-                                scan, logger, log_file, mode_value=mode_value))
+        try:
+            results.append(run_task(sequences, task, start, end, args.wstep,
+                                    args.mode, points, args.output, args.input,
+                                    scan, logger, log_file,
+                                    mode_value=mode_value))
+        except ValueError as e:
+            sys.exit(f"Error: {e}")
 
     total_duration = time.time() - total_start
 

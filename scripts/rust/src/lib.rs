@@ -78,7 +78,9 @@ fn build_chunk(chunk: &[(String, String)], step: usize) -> Chunk {
     let mut pos = 0usize;
     for (name, s) in chunk {
         let b = s.as_bytes();
-        let pad = ((b.len().wrapping_neg()).rem_euclid(step)) + 1;
+        // align every sequence start to a multiple of `step` (same formula
+        // as the Python kernels): len + pad == 0 (mod step)
+        let pad = (step - (b.len() + 1) % step) % step + 1;
         names.push(name.clone());
         seqs.push(s.clone());
         starts.push(pos);
@@ -276,12 +278,20 @@ fn calculate_k_b(
             if h2 == 0 || h2 == hit1 {
                 return Err(PyErr::new::<PyValueError, _>("Invalid second point"));
             }
+            if w2 == 0 {
+                return Err(PyErr::new::<PyValueError, _>("Window2 must be > 0"));
+            }
             if w2 == window1 {
                 return Err(PyErr::new::<PyValueError, _>(
                     "Window sizes of the two points must differ",
                 ));
             }
             let k = (w2 as f64 - window1 as f64) / (h2 as f64 - hit1 as f64);
+            if k <= 0.0 {
+                return Err(PyErr::new::<PyValueError, _>(
+                    "Calibration points must give a positive slope: the window must grow with the hit",
+                ));
+            }
             let b = window1 as f64 - k * hit1 as f64;
             (k, b)
         }
@@ -353,6 +363,27 @@ fn forget_dataset(token: String) -> PyResult<()> {
     Ok(())
 }
 
+/// Drop the per-word prefix-sum caches of a prepared dataset.
+///
+/// The Python side calls this when the pattern words change (between tasks),
+/// so a run with many single-letter patterns does not accumulate one
+/// prefix-sum array per word for every chunk.
+#[pyfunction]
+fn clear_word_cache(token: String) -> PyResult<()> {
+    let cache = prepared_cache().lock().map_err(|_| {
+        PyValueError::new_err("prepared-cache lock poisoned")
+    })?;
+    if let Some(prepared) = cache.get(&token) {
+        for chunk in &prepared.chunks {
+            let mut word_cs = chunk.word_cs.lock().map_err(|_| {
+                PyValueError::new_err("word-cache lock poisoned")
+            })?;
+            word_cs.clear();
+        }
+    }
+    Ok(())
+}
+
 /// Scan one (window, threshold) config over the prepared dataset.
 ///
 /// Hit counts use overlapping matching; the returned hit_count is the
@@ -389,6 +420,7 @@ fn ser_tool(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction_bound!(prepare_dataset, m)?)?;
     m.add_function(wrap_pyfunction_bound!(scan_config, m)?)?;
     m.add_function(wrap_pyfunction_bound!(forget_dataset, m)?)?;
+    m.add_function(wrap_pyfunction_bound!(clear_word_cache, m)?)?;
     m.add_class::<HitInfo>()?;
     Ok(())
 }

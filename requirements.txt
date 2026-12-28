@@ -1,7 +1,6 @@
 # Core dependencies (scan subcommand)
-numpy>=1.24            # vectorized scanning kernel
-                       # (optional: without it the tool falls back to a
-                       # slower Python fallback kernel with identical results)
+numpy>=1.24            # vectorized scanning kernel (the pure-Python fallback
+                       # is used automatically if numpy is not installed)
 openpyxl>=3.1.0        # Excel export
 biopython>=1.81        # FASTA parsing
 tqdm>=4.66.0           # progress bars

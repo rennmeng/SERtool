@@ -11,6 +11,7 @@ built on top of it.
 """
 
 import logging
+import math
 import os
 import re
 import sys
@@ -95,6 +96,44 @@ def setup_logger(task_name: str, log_dir: str = "./logs") -> Tuple[logging.Logge
 # Input / threshold model
 # ---------------------------------------------------------------------------
 
+_PATTERN_WORD_RE = re.compile(r'^[A-Za-z.]+$')
+
+
+def validate_pattern_words(words: Iterable[str], task_text: str = '') -> None:
+    """Reject pattern symbols other than ASCII letters and '.' wildcards."""
+    for word in words:
+        if not _PATTERN_WORD_RE.fullmatch(word):
+            bad = ''.join(sorted({
+                ch for ch in word
+                if not (('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ch == '.')
+            }))[:12]
+            label = f" in pattern {task_text!r}" if task_text else ''
+            raise ValueError(
+                f"Invalid pattern character(s) {bad!r}{label}: pattern words may "
+                "contain only ASCII letters and '.' wildcards (use '-' to "
+                "separate equivalent words)")
+
+
+def validate_sequence_alphabet(seq: str, record_name: str = '') -> None:
+    """Reject sequence symbols other than ASCII letters.
+
+    Wildcard '.' matches exactly one residue character, so sequences may not
+    contain gaps, stop symbols, digits, whitespace or punctuation.
+    """
+    if not seq:
+        return
+    if not (seq.isascii() and seq.isalpha()):
+        bad = ''.join(sorted({
+            ch for ch in seq
+            if not (('A' <= ch <= 'Z') or ('a' <= ch <= 'z'))
+        }))[:12]
+        label = f" in record {record_name!r}" if record_name else ''
+        raise ValueError(
+            f"Invalid sequence character(s) {bad!r}{label}: sequences may "
+            "contain only ASCII letters A-Z/a-z (no gaps, '*', digits, "
+            "whitespace inside the sequence, or punctuation)")
+
+
 def load_sequences(filepath: str, logger: logging.Logger) -> Dict[str, str]:
     """Load all records of a FASTA file into {description: sequence}.
 
@@ -113,7 +152,11 @@ def load_sequences(filepath: str, logger: logging.Logger) -> Dict[str, str]:
     for record in records:
         if record.description in sequences:
             duplicates += 1
-        sequences[record.description] = str(record.seq)
+        # normalize case: soft-masked (lowercase) FASTA input must match the
+        # uppercase patterns the same way
+        seq = str(record.seq).upper()
+        validate_sequence_alphabet(seq, record.description)
+        sequences[record.description] = seq
     if duplicates:
         logger.warning(f"{duplicates} duplicate FASTA descriptions were "
                         "overwritten (last record kept)")
@@ -137,9 +180,14 @@ def calculate_k_b(hit1: int, window1: int,
     if hit2 is not None:
         if hit2 <= 0 or hit2 == hit1:
             raise ValueError("Invalid second point")
+        if window2 is None or window2 <= 0:
+            raise ValueError("Window2 must be > 0")
         if window2 == window1:
             raise ValueError("Window sizes of the two points must differ")
         k = (window2 - window1) / (hit2 - hit1)
+        if k <= 0:
+            raise ValueError("Calibration points must give a positive slope: "
+                             "the window must grow with the hit")
         b = window1 - k * hit1
     else:
         k = window1 / hit1
@@ -148,11 +196,13 @@ def calculate_k_b(hit1: int, window1: int,
 
 
 def window_to_hit(window_size: int, k: float, b: float) -> int:
-    """Reverse the model window = k * hit + b:  hit = (window - b) / k.
+    """Reverse the model window = k * hit + b:  hit = ceil((window - b) / k).
 
-    The result is truncated and clamped to at least 1.
+    The threshold is the smallest whole hit count that satisfies the model
+    (rounded up), clamped to at least 1. The ratio is rounded to 9 decimals
+    first so calibration points map back to exactly their given hit.
     """
-    return max(1, int((window_size - b) / k))
+    return max(1, math.ceil(round((window_size - b) / k, 9)))
 
 
 def parse_points(mode: str, raw_points: Optional[List[int]]) -> List[int]:
@@ -171,6 +221,9 @@ def parse_points(mode: str, raw_points: Optional[List[int]]) -> List[int]:
         return raw_points
     if raw_points is None or len(raw_points) % 2 != 0:
         raise ValueError("In 'fix' mode, --point must provide an even number of integers")
+    for i in range(0, len(raw_points), 2):
+        if raw_points[i] <= 0 or raw_points[i + 1] <= 0:
+            raise ValueError("In 'fix' mode, --point hit and window values must be > 0")
     return raw_points
 
 
@@ -266,7 +319,8 @@ def _format_regions(regions: List[Region]) -> Tuple[str, int]:
         omitted -= 1
     text = "; ".join(entries)
     if omitted:
-        text += f"; … (+{omitted} more regions not shown)"
+        marker = f"… (+{omitted} more regions not shown)"
+        text = marker if not text else text + "; " + marker
     return text, omitted
 
 
@@ -292,23 +346,22 @@ class MatchedWindow(NamedTuple):
 
 
 def _best_scoring_subwindow(window: Union[MatchedWindow, Region],
-                            patterns: List[str], pattern_length: int,
-                            num_dots: int) -> List[Dict[str, Any]]:
+                            patterns: List[str], pattern_length: int) -> List[Dict[str, Any]]:
     """Exact best-scoring subwindow of a matched window or merged region.
 
-    Every contiguous subwindow is scored with 2 * L * H - len - num_dots * len,
-    where H counts the matches (overlaps included) fully contained in it.
-    Both branches run in time linear in the length of the region, so merged
-    regions of any size are searched exactly: single-residue patterns without
-    wildcards with Kadane's algorithm, other patterns with per-residue match
-    counts and prefix sums (subwindows shorter than the longest word are
-    enumerated directly). Ties are broken by longer length, then earlier
-    start.
+    Every contiguous subwindow is scored with 2 * L * H - len, where H counts
+    the matches (overlaps included) fully contained in it. Both branches run
+    in time linear in the length of the region, so merged regions of any size
+    are searched exactly: single-residue patterns without wildcards with
+    Kadane's algorithm, other patterns with per-residue match counts and
+    prefix sums (subwindows shorter than the longest word are enumerated
+    directly). Ties are broken by longer length, then earlier start.
     """
     seq = window.sequence
     W = len(seq)
+    has_dots = any('.' in p for p in patterns)
 
-    if num_dots == 0 and all(len(p) == 1 for p in patterns):
+    if not has_dots and all(len(p) == 1 for p in patterns):
         # Single-residue patterns without wildcards: a hit residue is worth
         # +1 and every other residue -1, so the best subwindow is the run
         # with the maximum sum.
@@ -336,12 +389,12 @@ def _best_scoring_subwindow(window: Union[MatchedWindow, Region],
         i, j, score = best_i, best_j, best_score
     else:
         # Other patterns. A match adds its gain when its last residue is
-        # reached and every residue costs 1 + num_dots, so the score of a
-        # subwindow is a prefix-sum difference minus the matches that start
-        # before the subwindow and are therefore not contained in it.
+        # reached and every residue costs 1, so the score of a subwindow is
+        # a prefix-sum difference minus the matches that start before the
+        # subwindow and are therefore not contained in it.
         word_max = max(len(p) for p in patterns)
         gain = 2 * pattern_length
-        cost = 1 + num_dots
+        cost = 1
         ends = [0] * W                  # matches ending at each residue
         words = []                      # (word length, prefix sums of match
                                         #  starts, match ends) per word
@@ -419,8 +472,14 @@ def _best_scoring_subwindow(window: Union[MatchedWindow, Region],
 
 def save_to_excel(unique_sequences: Dict[str, Any], excel_file: str,
                   pattern_length: int, all_words: List[str],
-                  logger: Optional[logging.Logger] = None) -> None:
-    """Write one row per gene: matched regions, best-scoring sub-windows, score."""
+                  logger: Optional[logging.Logger] = None,
+                  configs: Optional[List[Tuple[int, int]]] = None) -> None:
+    """Write one row per gene: matched regions, best-scoring sub-windows, score.
+
+    configs: the (window, hit) threshold pairs that were scanned. When given,
+    the Configurations column lists the pairs that produced matches; without
+    it, the observed (hit, window) pairs of the matched windows are listed.
+    """
     wb = Workbook()
     ws = wb.active
     ws.title = "Unique Sequences"
@@ -434,8 +493,6 @@ def save_to_excel(unique_sequences: Dict[str, Any], excel_file: str,
         'Score',
     ]
     ws.append(headers)
-
-    num_dots = all_words[0].count('.')
 
     all_rows = []
     summarized_genes = 0
@@ -453,7 +510,7 @@ def save_to_excel(unique_sequences: Dict[str, Any], excel_file: str,
         best = []
         for region in regions:
             best.extend(_best_scoring_subwindow(region, all_words,
-                                                pattern_length, num_dots))
+                                                pattern_length))
         final_score = max(c['score'] for c in best)
         top = [c for c in best if c['score'] == final_score]
         top.sort(key=lambda c: c['start'])
@@ -463,8 +520,20 @@ def save_to_excel(unique_sequences: Dict[str, Any], excel_file: str,
         if omitted_windows:
             summarized_genes += 1
 
-        configs = {(w.size, w.hit_count) for w in matched_windows}
-        config_str = ", ".join(f"(W{w},H{h})" for w, h in sorted(configs))
+        # (hit, window) pairs, hit first: the calibration convention is
+        # hit = x, window = y. With the scanned threshold pairs, a pair is
+        # listed when it produced at least one match; a window may match
+        # with more hits than its threshold, so the observed pairs are
+        # collapsed onto their configuration.
+        if configs is not None:
+            by_size: Dict[int, int] = {}
+            for mw in matched_windows:
+                by_size[mw.size] = max(by_size.get(mw.size, 0), mw.hit_count)
+            pairs = sorted((h, w) for w, h in configs
+                           if by_size.get(w, 0) >= h)
+        else:
+            pairs = sorted({(w.hit_count, w.size) for w in matched_windows})
+        config_str = ", ".join(f"(H{h},W{w})" for h, w in pairs)
 
         all_rows.append([
             gene,
@@ -505,8 +574,7 @@ _COLUMN_WIDTHS = [36, 30, 70, 44, 56, 9]
 
 _HEADER_FILL = PatternFill('solid', fgColor='2F6F8F')
 _HEADER_FONT = Font(bold=True, color='FFFFFF', size=11)
-_HEADER_ALIGN = Alignment(horizontal='center', vertical='center')
-_CELL_ALIGN = Alignment(vertical='top')
+_HEADER_ALIGN = Alignment(horizontal='left', vertical='center')
 # Skip per-cell styling above this row count (huge reports); widths/freeze/filter still apply
 _STYLE_ROW_LIMIT = 5000
 
@@ -527,10 +595,10 @@ def _style_report_sheet(ws, n_data_rows: int) -> None:
     ws.auto_filter.ref = ws.dimensions
 
     if n_data_rows <= _STYLE_ROW_LIMIT:
-        top = Alignment(vertical='top')
+        left = Alignment(horizontal='left', vertical='top')
         for row in ws.iter_rows(min_row=2):
             for cell in row:
-                cell.alignment = top
+                cell.alignment = left
 
 
 # ---------------------------------------------------------------------------
@@ -542,20 +610,23 @@ ScanFunction = Callable[[List[str], int, int], Iterable[Hit]]
 
 
 def _log_hms_coverage(logger: logging.Logger, configs: List[Tuple[int, int]],
-                      max_window_per_hit: Dict[int, int], mode: str,
+                      retained: List[Tuple[int, int]], mode: str,
                       start_window: int, end_window: int, window_step: int,
                       k: Optional[float], b: Optional[float]) -> None:
-    """Log which window sizes each surviving (window, hit) config covers."""
+    """Log the retained (window, hit) configs per hit threshold."""
+    by_hit: Dict[int, List[int]] = defaultdict(list)
+    for w, h in retained:
+        by_hit[h].append(w)
     items = []
-    for h in sorted(max_window_per_hit):
-        max_w = max_window_per_hit[h]
+    for h in sorted(by_hit):
         if mode == 'formula':
             covered_ws = [w for w in range(start_window, end_window + 1, window_step)
                           if window_to_hit(w, k, b) == h]
         else:
             covered_ws = [w for w, hit in configs if hit == h]
         covered_str = ",".join(f"W{w}" for w in sorted(covered_ws))
-        items.append(f"W{max_w}:H{h:<2} ({covered_str})")
+        kept_str = ",".join(f"W{w}" for w in sorted(by_hit[h]))
+        items.append(f"H{h}:{kept_str} ({covered_str})")
     logger.info("Max-Window Coverage Strategy (HMS):")
     for i in range(0, len(items), 4):
         logger.info("   " + "  ".join(items[i:i + 4]))
@@ -577,24 +648,31 @@ def run_task(sequences: Dict[str, str],
     """Scan all sequences for one pattern task and export the Excel report.
 
     `scan` is the engine-specific scanner: scan(words, window_size, min_hit)
-    must yield Hit records. `mode_value` carries the --score offset (score
+    must yield Hit records. `mode_value` carries the --score threshold (score
     mode) or --ratio ratio (proportion mode); it is unused otherwise.
     """
-    words = [w.strip() for w in task_words.split('-') if w.strip()]
+    # de-duplicate while keeping order: 'A-A' yields a single A word, so
+    # the hit count and the scoring pattern set stay consistent
+    raw_words = [w.strip() for w in task_words.split('-') if w.strip()]
+    words = list(dict.fromkeys(raw_words))
     if not words:
         raise ValueError("No valid words in task")
+    validate_pattern_words(words, task_words)
     pattern_length = len(words[0])
-    lengths = {w: len(w) for w in words}
-    if len(set(lengths.values())) > 1:
-        logger.warning(f"Warning: words have different lengths {lengths}. "
-                       f"Using {pattern_length}.")
+    if len({len(w) for w in words}) > 1:
+        raise ValueError(
+            f"All words in a task must have the same length: {task_words}")
 
     input_base = os.path.splitext(os.path.basename(input_filename))[0]
     excel_file = os.path.join(output_dir, f"{input_base}_{task_words}.xlsx")
 
     points_str = ",".join(map(str, points)) if points else "n/a"
-    logger.info(f"Task: '{task_words}' | Window: {start_window}-{end_window} "
-                f"(wstep={window_step}) | Mode: {mode} | Points: {points_str}")
+    if mode == 'fix':
+        window_str = "Window: from --point pairs (fix mode)"
+    else:
+        window_str = f"Window: {start_window}-{end_window} (wstep={window_step})"
+    logger.info(f"Task: '{task_words}' | {window_str} | Mode: {mode} | "
+                f"Points: {points_str}")
 
     # Build the (window, min_hits) configurations from the threshold model.
     configs: List[Tuple[int, int]] = []
@@ -612,43 +690,71 @@ def run_task(sequences: Dict[str, str],
     elif mode == 'fix':
         configs = [(points[i + 1], points[i]) for i in range(0, len(points), 2)]
     elif mode == 'score':
-        # Special form of the linear model with the Score-column slope:
-        # window = 2*L*hit + offset. A positive offset is more permissive
-        # than the zero-score line, a negative one is stricter.
+        # Special form of the linear model tied to the Score column:
+        # window = 2*L*hit - score_threshold. This is the smallest window
+        # threshold satisfying 2*L*H - W >= score_threshold, so a higher
+        # score is stricter and a lower (or negative) score is more permissive.
+        if mode_value is None:
+            raise ValueError("--score threshold is required in score mode")
+        score_threshold = float(mode_value)
+        if not math.isfinite(score_threshold):
+            raise ValueError("--score threshold must be a finite number")
         k = 2.0 * pattern_length
-        b = float(mode_value)
+        b = -score_threshold
         configs = [(w, window_to_hit(w, k, b))
                    for w in range(start_window, end_window + 1, window_step)]
-        logger.info(f"Score mode: window = {k:g}*hit + {b:g} "
-                    f"(pattern length {pattern_length})")
+        logger.info(f"Score mode: window = {k:g}*hit {b:+g} "
+                    f"(score threshold {score_threshold:g}, higher is stricter; "
+                    f"pattern length {pattern_length})")
     elif mode == 'proportion':
         # Proportional special form through the origin, given as the share of
         # the window that must be matches: hit >= ratio * window. ratio = 1 is
-        # full occupancy (hit = window).
+        # full occupancy (hit = window). The threshold is rounded up, so a
+        # window qualifies only at whole-hit counts that satisfy the share.
         if mode_value is None or not 0 < mode_value <= 1:
             raise ValueError("--ratio must be > 0 and <= 1")
-        k = 1.0 / float(mode_value)
-        b = 0.0
-        configs = [(w, window_to_hit(w, k, b))
+        configs = [(w, max(1, math.ceil(round(mode_value * w, 9))))
                    for w in range(start_window, end_window + 1, window_step)]
-        logger.info(f"Proportion mode: hit >= {mode_value:g} * window")
+        logger.info(f"Proportion mode: hit >= {mode_value:g} * window "
+                    "(thresholds rounded up)")
     else:
         raise ValueError(f"Unknown mode: {mode}")
     logger.info(f"Generated {len(configs)} configurations")
 
     # Max-window coverage strategy: for each hit threshold keep only the
-    # largest window requiring it, then sort by window size.
-    max_window_per_hit: Dict[int, int] = defaultdict(int)
-    for w, h in configs:
-        if w > max_window_per_hit[h]:
-            max_window_per_hit[h] = w
+    # largest window requiring it that still fits a sequence in the dataset.
+    # For each distinct sequence length L, the largest config with window
+    # <= L is retained for every hit threshold, so short sequences are not
+    # missed (the single global max would drop the smaller windows they
+    # need). Fix mode is exempt: the user names exact (hit, window) pairs
+    # and every one must be scanned.
+    if mode == 'fix':
+        final_configs = sorted(set(configs), key=lambda x: (x[0], x[1]))
+        logger.info(f"Scanning {len(final_configs)} configs "
+                    "(fix mode; all pairs scanned)")
+    else:
+        seq_lengths = sorted({len(s) for s in sequences.values()})
+        max_len = seq_lengths[-1] if seq_lengths else 0
+        by_hit: Dict[int, List[int]] = defaultdict(list)
+        for w, h in configs:
+            if w <= max_len:
+                by_hit[h].append(w)
+        kept = set()
+        for h, ws in by_hit.items():
+            ws = sorted(set(ws))
+            j = -1
+            for L in seq_lengths:
+                while j + 1 < len(ws) and ws[j + 1] <= L:
+                    j += 1
+                if j >= 0:
+                    kept.add((ws[j], h))
+                if L >= ws[-1]:
+                    break
+        final_configs = sorted(kept, key=lambda x: (x[0], x[1]))
 
-    final_configs = [(max_window_per_hit[h], h) for h in sorted(max_window_per_hit)]
-    final_configs.sort(key=lambda x: x[0])
-
-    _log_hms_coverage(logger, configs, max_window_per_hit, mode,
-                      start_window, end_window, window_step, k, b)
-    logger.info(f"Scanning {len(final_configs)} configs (was {len(configs)})")
+        _log_hms_coverage(logger, configs, final_configs, mode,
+                          start_window, end_window, window_step, k, b)
+        logger.info(f"Scanning {len(final_configs)} configs (was {len(configs)})")
 
     unique_sequences: Dict[str, Any] = {}
     task_start = time.time()
@@ -678,7 +784,7 @@ def run_task(sequences: Dict[str, str],
     genes_found = len(unique_sequences)
 
     save_to_excel(unique_sequences, excel_file, pattern_length=pattern_length,
-                  all_words=words, logger=logger)
+                  all_words=words, logger=logger, configs=final_configs)
 
     logger.info(f"[{end_time_str}] Task '{task_words}' completed!")
     logger.info(f"Found {genes_found} unique genes")

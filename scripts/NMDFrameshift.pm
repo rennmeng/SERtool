@@ -87,8 +87,13 @@ sub run {
 
     my $nmd_escape = "NoPTC";
     if ($has_ptc && defined $ptc_aa_index) {
-        # Pass the full mutant DNA and AA index to the new function
-        $nmd_escape = $self->_determine_nmd_escape_v2($tr, $full_mutant_dna, $ptc_aa_index, $codon_table);
+        # only a stop before the wild-type stop is a PTC; a frameshift that
+        # removes the natural stop and reads into the 3'UTR is not
+        if ($ptc_aa_index >= length($wt_protein)) {
+            $has_ptc = 0;
+        } else {
+            $nmd_escape = $self->_determine_nmd_escape_v2($tr, $full_mutant_dna, $ptc_aa_index, $codon_table);
+        }
     }
 
     return {
@@ -104,22 +109,44 @@ sub run {
 sub _determine_nmd_escape_v2 {
     my ($self, $tr, $full_mutant_dna, $ptc_aa_index, $codon_table) = @_;
 
-    my $cds_genomic_start;
-    my $cds_genomic_end;
     my $strand = $tr->strand;
-
-    if ($strand == 1) {
-        $cds_genomic_start = $tr->coding_region_start;
-        $cds_genomic_end   = $tr->coding_region_end;
-    } else {
-        $cds_genomic_start = $tr->coding_region_end;
-        $cds_genomic_end   = $tr->coding_region_start;
-    }
-
-    my $target_nt_pos_in_transcript = $ptc_aa_index * 3 + 1; # 1-based position in the artificial transcript sequence
 
     my @exons = sort { $strand == 1 ? $a->start <=> $b->start : $b->start <=> $a->start }
                 @{ $tr->get_all_Exons };
+
+    # transcript-coordinate offset of the CDS start: the PTC index is relative
+    # to the CDS, while @exons spans the full transcript including the 5'UTR
+    # (and introns do not contribute to transcript coordinates).
+    my $five_utr_len = 0;
+    my $crs = $tr->coding_region_start;
+    my $cre = $tr->coding_region_end;
+    if (defined $crs && defined $cre) {
+        if ($strand == 1) {
+            foreach my $exon (@exons) {
+                if ($exon->end < $crs) {
+                    $five_utr_len += $exon->length;
+                } elsif ($exon->start < $crs && $crs <= $exon->end) {
+                    $five_utr_len += $crs - $exon->start;
+                    last;
+                }
+            }
+        } else {
+            foreach my $exon (@exons) {
+                if ($exon->start > $cre) {
+                    $five_utr_len += $exon->length;
+                } elsif ($exon->start <= $cre && $cre < $exon->end) {
+                    $five_utr_len += $exon->end - $cre;
+                    last;
+                }
+            }
+        }
+    }
+
+    # 1-based position in the spliced transcript. Note: after an indel the
+    # mutant CDS coordinates are shifted by the net length change; the
+    # shift is ignored here (approximation for PTCs far downstream of a
+    # large indel).
+    my $target_nt_pos_in_transcript = $five_utr_len + $ptc_aa_index * 3 + 1;
 
     my $current_transcript_pos = 1;
     my $ptc_genomic_pos = undef;

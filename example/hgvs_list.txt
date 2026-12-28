@@ -1,6 +1,6 @@
 # HGVS example list for the nmdframeshift pipeline (one per line).
 # Lines starting with '#' are comments.
-# All except the last are literature variants that resolve via Ensembl REST.
+# All except the last are literature variants; they are resolved offline against the RefSeq/GENCODE reference data.
 
 # BRCA1 founder frameshift
 NM_007294.4:c.5266dup

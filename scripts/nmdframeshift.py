@@ -45,6 +45,7 @@ from tqdm import tqdm
 try:
     from scripts.ser_common import cprint, setup_logger
 except ImportError:  # direct execution: python scripts/nmdframeshift.py
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from ser_common import cprint, setup_logger
 
 # pyfaidx is imported lazily inside FastaReader: --help and reference-data
@@ -82,40 +83,69 @@ def _default_data_dir() -> str:
 
 
 def _download(url: str, dest_path: str) -> None:
-    """Streamed download with a tqdm progress bar (stdlib + tqdm only)."""
+    """Streamed download with a tqdm progress bar (stdlib + tqdm only).
+
+    The file is written to a .part side file first and moved into place only
+    after the download completes, so an interrupted download never leaves a
+    truncated file at the final path.
+    """
     import urllib.request
 
     print(f"  Downloading: {url}")
     req = urllib.request.urlopen(url, timeout=120)
     total = int(req.headers.get('Content-Length') or 0)
     done = 0
-    with open(dest_path, 'wb') as f, tqdm(total=total or None, unit='B',
-                                          unit_scale=True, unit_divisor=1024,
-                                          desc='  Downloading', ncols=90,
-                                          leave=True) as bar:
-        while True:
-            chunk = req.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            bar.update(len(chunk))
-    req.close()
+    part_path = dest_path + '.part'
+    try:
+        with open(part_path, 'wb') as f, tqdm(total=total or None, unit='B',
+                                              unit_scale=True, unit_divisor=1024,
+                                              desc='  Downloading', ncols=90,
+                                              leave=True) as bar:
+            while True:
+                chunk = req.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                bar.update(len(chunk))
+    except BaseException:
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        req.close()
+    os.replace(part_path, dest_path)
 
 
 def _gunzip(src_path: str, dest_path: str) -> None:
-    """Streamed gzip decompression with a tqdm progress bar."""
+    """Streamed gzip decompression with a tqdm progress bar.
+
+    Written to a .part side file and moved into place only after the
+    extraction completes (atomic, like _download).
+    """
     print(f"  Extracting: {src_path} -> {dest_path}")
-    total = os.path.getsize(src_path)
-    with gzip.open(src_path, 'rb') as src, open(dest_path, 'wb') as dst, \
-            tqdm(total=total, unit='B', unit_scale=True, unit_divisor=1024,
-                 desc='  Extracting', ncols=90, leave=True) as bar:
-        while True:
-            chunk = src.read(1 << 20)
-            if not chunk:
-                break
-            dst.write(chunk)
-            bar.update(len(chunk))
+    part_path = dest_path + '.part'
+    # the compressed size is not the decompressed total; show bytes processed
+    # without a percentage rather than a wrong total
+    try:
+        with gzip.open(src_path, 'rb') as src, open(part_path, 'wb') as dst, \
+                tqdm(total=None, unit='B', unit_scale=True, unit_divisor=1024,
+                     desc='  Extracting', ncols=90, leave=True) as bar:
+            while True:
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                dst.write(chunk)
+                bar.update(len(chunk))
+    except BaseException:
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+        raise
+    os.replace(part_path, dest_path)
 
 
 def _ref_key(hgvs: str) -> str:
@@ -154,7 +184,15 @@ def _ensure_one(spec: Dict, data_dir: str, download: bool) -> Tuple[str, str]:
     print(f"  Downloading {label} reference files (one-time step)...")
     _download(spec['gtf_url'], gtf_path)
     _download(spec['fasta_url'], fasta_path + '.gz')
-    _gunzip(fasta_path + '.gz', fasta_path)
+    try:
+        _gunzip(fasta_path + '.gz', fasta_path)
+    except BaseException:
+        # do not leave the downloaded archive behind after a failed extraction
+        try:
+            os.remove(fasta_path + '.gz')
+        except OSError:
+            pass
+        raise
     os.remove(fasta_path + '.gz')
     print(f"  ✓ Reference files ready: {data_dir}")
     return gtf_path, fasta_path
@@ -185,6 +223,10 @@ def ensure_references(queries: List[str], data_dir: str, download: bool = False,
 # GTF / FASTA parsing and local conversion
 # ===========================================================================
 
+# bump whenever the parsed GTF cache layout changes so old pickle caches are
+# not reused across incompatible versions
+GTF_CACHE_VERSION = 2
+
 
 class GTFExonParser:
     def __init__(self, gtf_file: str, cache_dir: str = ".cache", force_reparse: bool = False):
@@ -211,7 +253,7 @@ class GTFExonParser:
     def _get_cache_key(self) -> str:
         mtime = os.path.getmtime(self.gtf_file)
         size = os.path.getsize(self.gtf_file)
-        key = f"{self.gtf_file}_{mtime}_{size}"
+        key = f"{self.gtf_file}_{mtime}_{size}_v{GTF_CACHE_VERSION}"
         return hashlib.md5(key.encode()).hexdigest()
 
     def _get_cache_path(self) -> str:
@@ -226,10 +268,18 @@ class GTFExonParser:
         try:
             with open(cache_path, 'rb') as f:
                 data = pickle.load(f)
-                self.transcript_exons = defaultdict(list)
-                self.transcript_exons.update(data['exons'])
-                self.transcript_info = data['info']
-                self.gtf_format = data.get('gtf_format', 'unknown')
+            if data.get('cache_version') != GTF_CACHE_VERSION:
+                return False
+            self.transcript_exons = defaultdict(list)
+            self.transcript_exons.update(data['exons'])
+            self.transcript_info = data['info']
+            self.gtf_format = data.get('gtf_format', 'unknown')
+            # cached exons may predate the coordinate-order fallback; apply
+            # the same ordering here so caches behave like fresh parses
+            for tid, exons in self.transcript_exons.items():
+                if exons and all(e['exon_number'] == 0 for e in exons):
+                    strand = exons[0].get('strand', '+')
+                    exons.sort(key=lambda x: x['start'], reverse=strand == '-')
             return True
         except Exception as e:
             print(f"  Cache load failed: {e}")
@@ -239,6 +289,7 @@ class GTFExonParser:
         cache_path = self._get_cache_path()
         try:
             data = {
+                'cache_version': GTF_CACHE_VERSION,
                 'exons': dict(self.transcript_exons),
                 'info': self.transcript_info,
                 'gtf_format': self.gtf_format
@@ -327,20 +378,37 @@ class GTFExonParser:
                         'type': attr_dict.get('utr_type', '')
                     })
                 elif feature == 'start_codon':
-                    self.transcript_info[transcript_id]['start_codon'] = {
-                        'start': start,
-                        'end': end,
-                        'frame': frame
-                    }
+                    prev = self.transcript_info[transcript_id]['start_codon']
+                    if prev is None:
+                        self.transcript_info[transcript_id]['start_codon'] = {
+                            'start': start,
+                            'end': end,
+                            'frame': frame
+                        }
+                    else:
+                        prev['start'] = min(prev['start'], start)
+                        prev['end'] = max(prev['end'], end)
                 elif feature == 'stop_codon':
-                    self.transcript_info[transcript_id]['stop_codon'] = {
-                        'start': start,
-                        'end': end,
-                        'frame': frame
-                    }
+                    prev = self.transcript_info[transcript_id]['stop_codon']
+                    if prev is None:
+                        self.transcript_info[transcript_id]['stop_codon'] = {
+                            'start': start,
+                            'end': end,
+                            'frame': frame
+                        }
+                    else:
+                        prev['start'] = min(prev['start'], start)
+                        prev['end'] = max(prev['end'], end)
 
         for tid in self.transcript_exons:
-            self.transcript_exons[tid].sort(key=lambda x: x['exon_number'])
+            exons = self.transcript_exons[tid]
+            exons.sort(key=lambda x: x['exon_number'])
+            # a missing exon_number makes every entry 0 and keeps the file's
+            # raw order; on a minus-strand transcript that order is usually
+            # genomic ascending, i.e. backwards — fall back to coordinates
+            if all(e['exon_number'] == 0 for e in exons):
+                strand = exons[0].get('strand', '+')
+                exons.sort(key=lambda x: x['start'], reverse=strand == '-')
 
         for tid in self.transcript_info:
             if 'cds' in self.transcript_info[tid]:
@@ -384,6 +452,37 @@ class FastaReader:
         print(f"  Loading FASTA index: {fasta_file}")
         self.fasta = Fasta(fasta_file, sequence_always_upper=True)
         print(f"  ✓ Loaded {len(self.fasta.keys())} chromosomes")
+        # canonical chromosome name (1..22, X, Y, M) -> FASTA key, so
+        # chr1 / 1 / NC_000001.11 refer to the same sequence
+        self._chrom_alias: Dict[str, str] = {}
+        for key in self.fasta.keys():
+            canon = self._canonical_chrom(key)
+            if canon and canon not in self._chrom_alias:
+                self._chrom_alias[canon] = key
+
+    @staticmethod
+    def _canonical_chrom(name: str) -> Optional[str]:
+        """Map chr1 / 1 / NC_000001.11 / chrX / X / MT to one label."""
+        s = name.strip()
+        if s.startswith('chr'):
+            s = s[3:]
+        m = re.match(r'^NC_(\d+)(?:\.\d+)?$', s)
+        if m:
+            num = int(m.group(1))
+            if 1 <= num <= 22:
+                return str(num)
+            if num == 23:
+                return 'X'
+            if num == 24:
+                return 'Y'
+            if num == 12920:
+                return 'M'
+            return None
+        if s in ('M', 'MT'):
+            return 'M'
+        if s in ('X', 'Y') or re.match(r'^\d+$', s):
+            return s
+        return None
 
     def fetch_sequence(self, chrom: str, start_1based: int, end_1based: int) -> str:
         try:
@@ -400,6 +499,9 @@ class FastaReader:
             else:
                 alt_names.append(f"chr{chrom}")
                 alt_names.append(f"NC_{chrom}")
+            canon = self._canonical_chrom(chrom)
+            if canon and canon in self._chrom_alias:
+                alt_names.insert(0, self._chrom_alias[canon])
 
             for alt_chrom in alt_names:
                 try:
@@ -460,14 +562,8 @@ class ProteinTranslator:
                     break
                 protein.append(aa)
 
-        # if no stop codon was hit, check the tail of the sequence
-        if stop_codon_position is None and len(cds_seq) > 0:
-            last_codon = cds_seq[-3:] if len(cds_seq) >= 3 else ''
-            if last_codon in ['TAA', 'TAG', 'TGA']:
-                aa = cls.CODON_TABLE.get(last_codon, 'X')
-                if aa == '*':
-                    protein.append('*')
-                    stop_codon_position = len(cds_seq)
+        # if no stop codon was hit, the loop already covered every complete
+        # codon; nothing more to check
 
         if stop_codon_position:
             cds_until_stop = cds_seq[:stop_codon_position]
@@ -483,7 +579,7 @@ class ProteinTranslator:
             'E': 'Glu', 'Q': 'Gln', 'G': 'Gly', 'H': 'His', 'I': 'Ile',
             'L': 'Leu', 'K': 'Lys', 'M': 'Met', 'F': 'Phe', 'P': 'Pro',
             'S': 'Ser', 'T': 'Thr', 'W': 'Trp', 'Y': 'Tyr', 'V': 'Val',
-            '*': 'Ter'
+            '*': 'Ter', 'X': 'Xaa', 'U': 'Sec', 'O': 'Pyl'
         }
         return mapping.get(aa, aa)
 
@@ -496,8 +592,8 @@ class HGVSConverter:
 
     def parse_hgvs(self, hgvs: str) -> Tuple[str, str, int, Optional[int], Optional[str]]:
         patterns = [
-            r'^([^:]+):c\.(\d+)(?:_(\d+))?(del|dup|ins|>)(.*)$',
-            r'^([^:]+):c\.(\d+)([A-Z])>([A-Z])$',
+            r'^([^:]+):c\.(\d+)(?:_(\d+))?(delins|del|dup|ins)(.*)$',
+            r'^([^:]+):c\.(\d+)([A-Za-z])>([A-Za-z])$',
         ]
 
         for pattern in patterns:
@@ -510,11 +606,26 @@ class HGVSConverter:
                     pos2 = int(groups[2]) if groups[2] else None
                     var_type = groups[3]
                     var_seq = groups[4] if groups[4] else None
-                    return transcript_id, var_type, pos1, pos2, var_seq
-                elif len(groups) == 4:
+                else:
                     transcript_id = groups[0]
                     pos1 = int(groups[1])
-                    return transcript_id, '>', pos1, None, groups[3]
+                    var_type = '>'
+                    pos2 = None
+                    var_seq = groups[3]
+                if var_seq is not None:
+                    var_seq = var_seq.upper().replace('U', 'T')
+                if var_type in ('ins', 'delins'):
+                    if not var_seq:
+                        raise ValueError(
+                            f"Inserted sequence missing in {hgvs}")
+                    if not re.fullmatch(r'[ACGTNRYSWKMBDHV]+', var_seq):
+                        raise ValueError(
+                            f"Invalid nucleotide sequence in {hgvs}: {var_seq}")
+                elif var_type in ('del', 'dup') and var_seq is not None:
+                    if not re.fullmatch(r'[ACGTNRYSWKMBDHV]+', var_seq):
+                        raise ValueError(
+                            f"Invalid nucleotide sequence in {hgvs}: {var_seq}")
+                return transcript_id, var_type, pos1, pos2, var_seq
 
         raise ValueError(f"Invalid HGVS format: {hgvs}")
 
@@ -526,16 +637,16 @@ class HGVSConverter:
         if exons:
             return transcript_id, False
 
+        # the query may be versioned or not; the GTF may store a different
+        # or versionless id (e.g. query NM_000546.5, GTF NM_000546.6) —
+        # always fall back by base id
         base_id = self._remove_version(transcript_id)
-        if base_id != transcript_id:
-            exons = self.gtf_parser.get_exons(base_id)
-            if exons:
-                return base_id, True
-            # the GTF may store a different/ranged version of the same
-            # transcript (e.g. query .5, GTF .6); fall back by base id
-            cand = self.gtf_parser.find_by_base(base_id)
-            if cand and self.gtf_parser.get_exons(cand):
-                return cand, True
+        exons = self.gtf_parser.get_exons(base_id)
+        if exons:
+            return base_id, base_id != transcript_id
+        cand = self.gtf_parser.find_by_base(base_id)
+        if cand and self.gtf_parser.get_exons(cand):
+            return cand, True
 
         return None, False
 
@@ -759,6 +870,14 @@ class HGVSConverter:
             total_len = sum(exon['end'] - exon['start'] + 1 for exon in exons)
             return self.get_transcript_sequence(found_id, cdna_cds_start, total_len)
         else:
+            # a custom GTF may have no stop_codon feature and already include
+            # the stop codon in CDS; do not append three more bases then
+            if cdna_cds_end and not stop_codon:
+                cds_guess = self.get_transcript_sequence(
+                    found_id, cdna_cds_start, cdna_cds_end)
+                if len(cds_guess) >= 3 and cds_guess[-3:].upper() in (
+                        'TAA', 'TAG', 'TGA'):
+                    return cds_guess
             if cdna_stop_end:
                 return self.get_transcript_sequence(found_id, cdna_cds_start, cdna_stop_end)
             elif cdna_cds_end:
@@ -773,6 +892,28 @@ class HGVSConverter:
 
         start_idx = pos1 - 1
         end_idx = (pos2 - 1) if pos2 else start_idx
+
+        if not (0 <= start_idx <= end_idx < len(seq)):
+            raise ValueError(
+                f"Variant position {pos1}-{pos2} outside the sequence "
+                f"(length {len(seq)}): {hgvs}")
+
+        if var_type == '>':
+            m = re.match(r'^[^:]+:c\.(\d+)([A-Za-z])>', hgvs)
+            if not m:
+                raise ValueError(f"Invalid substitution format: {hgvs}")
+            if seq[start_idx].upper() != m.group(2).upper():
+                raise ValueError(
+                    f"Reference base mismatch at c.{m.group(1)}: HGVS says "
+                    f"{m.group(2)}, reference has {seq[start_idx]}: {hgvs}")
+
+        if var_type in ('del', 'dup') and var_seq:
+            ref_part = seq[start_idx:end_idx + 1].upper()
+            if var_seq.upper() != ref_part:
+                raise ValueError(
+                    f"Reference sequence mismatch at c.{pos1}"
+                    f"{'_' + str(pos2) if pos2 else ''}{var_type}: HGVS says "
+                    f"{var_seq}, reference has {ref_part}: {hgvs}")
 
         if var_type == 'del':
             if pos2:
@@ -790,27 +931,42 @@ class HGVSConverter:
             mutant = seq[:start_idx + 1] + var_seq + seq[start_idx + 1:]
             return mutant, 'ins', start_idx, start_idx
 
+        elif var_type == 'delins':
+            mutant = seq[:start_idx] + var_seq + seq[end_idx + 1:]
+            return mutant, 'delins', start_idx, end_idx
+
         elif var_type == '>':
-            if pos2:
-                mutant = seq[:start_idx] + var_seq + seq[end_idx + 1:]
-            else:
-                mutant = seq[:start_idx] + var_seq + seq[start_idx + 1:]
-            return mutant, 'sub', start_idx, end_idx
+            mutant = seq[:start_idx] + var_seq + seq[start_idx + 1:]
+            return mutant, 'sub', start_idx, start_idx
 
         else:
             raise ValueError(f"Unsupported variant type: {var_type}")
 
+    def _affected_end(self, hgvs: str) -> Optional[int]:
+        """Last reference CDS nucleotide the variant touches.
+
+        For insertions the inserted bases have no reference span; the change
+        acts at the boundary after pos1, so pos1 is returned.
+        """
+        _, var_type, pos1, pos2, _ = self.parse_hgvs(hgvs)
+        if var_type == 'ins':
+            return pos1
+        return pos2 if pos2 is not None else pos1
+
     def is_frameshift_variant(self, hgvs: str) -> bool:
         """True if the nucleotide change shifts the reading frame.
 
-        A substitution never shifts. An indel shifts when its length is not
-        a multiple of 3.
+        A substitution never shifts. An indel shifts when the net length
+        change is not a multiple of 3.
         """
         _, var_type, pos1, pos2, var_seq = self.parse_hgvs(hgvs)
         if var_type == '>':
             return False
         if var_type == 'ins':
-            length = len(var_seq)
+            length = len(var_seq or '')
+        elif var_type == 'delins':
+            deleted = (pos2 - pos1 + 1) if pos2 else 1
+            length = len(var_seq or '') - deleted
         elif pos2:
             length = pos2 - pos1 + 1
         else:
@@ -818,13 +974,24 @@ class HGVSConverter:
         return length % 3 != 0
 
     def get_protein_change(self, wt_protein: str, mut_protein: str,
-                           frameshift: Optional[bool] = None) -> str:
+                           frameshift: Optional[bool] = None,
+                           affected_end: Optional[int] = None,
+                           cds_aa_len: Optional[int] = None,
+                           stop_premature: Optional[bool] = None,
+                           ref_codon_range: Optional[Tuple[int, int]] = None,
+                           var_is_ins: bool = False,
+                           var_is_dup: bool = False) -> str:
         """HGVS p. notation for the change, exact for in-frame variants.
 
         frameshift: whether the nucleotide change shifts the reading frame
         (see is_frameshift_variant). When omitted it is inferred from the
         proteins: a frameshift never re-aligns after the changed site, an
         in-frame change does.
+        affected_end: the last reference CDS nucleotide the variant touches
+        (pos2, or pos1 for insertions). Used to tell a stop-loss / extension
+        (the change reaches the stop codon) from an insertion strictly
+        between the last residue and the stop codon, which keeps its
+        ins/dup naming.
         """
         if wt_protein == mut_protein:
             return "p.="
@@ -832,28 +999,31 @@ class HGVSConverter:
         if not mut_protein:
             return "p.?"
 
-        if not wt_protein.endswith('*'):
-            wt_protein = wt_protein + '*'
-
-        if not mut_protein.endswith('*'):
-            mut_protein = mut_protein + '*'
-
         three = self.translator.get_amino_acid_three_letter
         min_len = min(len(wt_protein), len(mut_protein))
 
         # common prefix and common suffix locate the changed segment exactly,
-        # even when the changed codons span two residues
+        # even when the changed codons span two residues. A premature stop
+        # introduced by the variant must not be aligned with the wild-type
+        # natural stop: exclude the mutant trailing '*' from the suffix so
+        # that it stays inside the replaced segment (delins ...Ter)
         prefix = 0
         while prefix < min_len and wt_protein[prefix] == mut_protein[prefix]:
             prefix += 1
+        mut_cmp = mut_protein
+        if stop_premature and mut_protein.endswith('*') and prefix < len(mut_protein) \
+                and mut_protein[prefix] != '*':
+            mut_cmp = mut_protein[:-1]
         suffix = 0
-        while (suffix < min_len - prefix
+        while (suffix < min(len(wt_protein), len(mut_cmp)) - prefix
                and wt_protein[len(wt_protein) - 1 - suffix]
-               == mut_protein[len(mut_protein) - 1 - suffix]):
+               == mut_cmp[len(mut_cmp) - 1 - suffix]):
             suffix += 1
 
         wt_seg = wt_protein[prefix:len(wt_protein) - suffix]
-        mut_seg = mut_protein[prefix:len(mut_protein) - suffix]
+        mut_seg = mut_protein[prefix:len(mut_cmp) - suffix]
+        if stop_premature and mut_protein.endswith('*') and mut_cmp != mut_protein:
+            mut_seg += '*'
         delta = len(mut_protein) - len(wt_protein)
 
         if frameshift is None:
@@ -868,20 +1038,110 @@ class HGVSConverter:
         if frameshift:
             pos = prefix + 1
             wt_aa_3 = three(wt_protein[prefix]) if prefix < len(wt_protein) else '-'
+            # an immediate stop at the changed residue is a nonsense
+            # substitution (HGVS: p.Tyr4Ter, not p.Tyr4TerfsTer1)
+            if prefix < len(mut_protein) and mut_protein[prefix] == '*':
+                return f"p.{wt_aa_3}{pos}Ter"
             mut_aa_3 = three(mut_protein[prefix]) if prefix < len(mut_protein) else '-'
             stop_pos = mut_protein.find('*', prefix)
+            # a frameshift starting at the natural stop position itself
+            # (extension into the 3'UTR) is an extension per HGVS
+            # (p.TerNNNXaaextTerMM); upstream frameshifts stay fsTer
+            wt_stop_idx = wt_protein.find('*')
+            if cds_aa_len is not None and wt_stop_idx != -1 and prefix >= wt_stop_idx:
+                ext = stop_pos - wt_stop_idx if stop_pos != -1 else None
+                if ext:
+                    return (f"p.Ter{wt_stop_idx + 1}{mut_aa_3}"
+                            f"extTer{ext}")
+                return f"p.Ter{wt_stop_idx + 1}{mut_aa_3}extTer?"
+            # frameshift, even when the new stop lies in the 3'UTR (HGVS:
+            # changes shifting the frame are fs, whatever happened to the
+            # natural stop); the number counts the changed residue as codon 1
+            # through the new stop
             if stop_pos != -1:
                 fs_length = stop_pos - prefix + 1
                 if fs_length > 0:
-                    return f"p.{wt_aa_3}{pos}{mut_aa_3}fs*{fs_length}"
-            return f"p.{wt_aa_3}{pos}{mut_aa_3}fs"
+                    return f"p.{wt_aa_3}{pos}{mut_aa_3}fsTer{fs_length}"
+            return f"p.{wt_aa_3}{pos}{mut_aa_3}fsTer?"
 
         # --- in-frame change: exact HGVS naming -------------------------
+        # insertion or delins that introduces a premature stop inside the
+        # inserted sequence: the reference range comes from the DNA variant
+        # (pos1/pos2 mapped to codons), never extended to the wild-type
+        # natural stop; the inserted tail (up to and including the new Ter)
+        # comes from the actual mutant protein, so frame and junction are
+        # always correct. This branch runs BEFORE the generic nonsense /
+        # stop-gain logic so a coinciding prefix cannot swallow the variant
+        # (ref ABCDEFG*, replace codons 3-4 by CysTer -> mut ABC*: the
+        # prefix would absorb Cys3 and mis-report p.Asp4Ter; the correct
+        # HGVS is p.Cys3_Asp4delinsCysTer). HGVS examples:
+        # p.(Pro46_Asn47insSerSerTer), p.(Pro578_Lys579delinsLeuTer)
+        if (stop_premature and ref_codon_range and not var_is_dup
+                and mut_protein.endswith('*')):
+            first, last = ref_codon_range
+            first = max(1, min(first, len(wt_protein)))
+            # pure ins: the inserted residues start right after the left
+            # flank (mut index first); delins: they start at the first
+            # replaced residue (mut index first - 1)
+            mut_start = first if var_is_ins else first - 1
+            mut_stop_idx = mut_protein.find('*', mut_start)
+            if mut_stop_idx == -1:
+                mut_stop_idx = len(mut_protein) - 1
+            mut_tail = mut_protein[mut_start:mut_stop_idx + 1]
+            tail3 = ''.join(three(a) for a in mut_tail)
+            if var_is_ins:
+                # flanking reference codons around the insertion point
+                last = min(max(last, first), len(wt_protein))
+                return (f"p.{three(wt_protein[first - 1])}{first}_"
+                        f"{three(wt_protein[last - 1])}{last}ins{tail3}")
+            last = min(max(last, first), len(wt_protein))
+            # a bare stop replacing the reference codon(s) is an immediate
+            # termination (nonsense, p.XaaNNNTer), not delinsTer, whether one
+            # or several codons were deleted; residues + Ter (e.g. CysTer)
+            # stay delins
+            if tail3 == 'Ter':
+                return f"p.{three(wt_protein[first - 1])}{first}Ter"
+            if first == last:
+                return f"p.{three(wt_protein[first - 1])}{first}delins{tail3}"
+            return (f"p.{three(wt_protein[first - 1])}{first}_"
+                    f"{three(wt_protein[last - 1])}{last}delins{tail3}")
+
         # stop gained at the changed site: the first changed residue is the
         # new stop (nonsense, p.XaaNNNTer)
         if (prefix < len(mut_protein) and mut_protein[prefix] == '*'
                 and wt_seg and wt_protein[prefix] != '*'):
             return f"p.{three(wt_seg[0])}{prefix + 1}Ter"
+
+        if not wt_seg and not mut_seg:
+            return "p.="
+
+        # stop-loss / extension (HGVS: extension takes priority over fs and
+        # delins): the variant reaches the natural stop codon and replaces
+        # it with an amino acid. The new stop is counted from the original
+        # stop position (p.TerNNNXaaextTerMM); extTer? when no new stop is
+        # found. Works for delta == 0 (plain substitution of the stop) too.
+        wt_stop_idx = wt_protein.find('*')
+        stop_nt_start = wt_stop_idx * 3 + 1 if wt_stop_idx != -1 else None
+        reaches_stop = affected_end is None or (
+            stop_nt_start is not None and affected_end >= stop_nt_start)
+        if (reaches_stop and wt_stop_idx != -1
+                and prefix == wt_stop_idx and prefix < len(mut_protein)
+                and mut_protein[prefix] != '*' and wt_protein.endswith('*')):
+            if mut_protein.endswith('*'):
+                ext = len(mut_protein) - 1 - prefix
+                return f"p.Ter{wt_stop_idx + 1}{three(mut_protein[prefix])}extTer{ext}"
+            return f"p.Ter{wt_stop_idx + 1}{three(mut_protein[prefix])}extTer?"
+
+        if delta != 0 and wt_seg and mut_seg:
+            # an in-frame delins spanning the segment: both sides changed.
+            # (A delins whose inserted sequence carries a premature stop is
+            # handled earlier via ref_codon_range, so the reference range is
+            # never extended to the natural stop here.)
+            head = (f"p.{three(wt_seg)}{prefix + 1}delins"
+                    if len(wt_seg) == 1 else
+                    f"p.{three(wt_seg[0])}{prefix + 1}_"
+                    f"{three(wt_seg[-1])}{prefix + len(wt_seg)}delins")
+            return head + ''.join(three(a) for a in mut_seg)
 
         if delta == 0:
             # equal lengths: one residue exchanged (missense) or several
@@ -916,7 +1176,19 @@ class HGVSConverter:
                 return f"p.{three(ins)}{start}dup"
             return (f"p.{three(ins[0])}{start - k + 1}_"
                     f"{three(ins[-1])}{start}dup")
+        if start == 0:
+            # N-terminal insertion: represented as replacing the first
+            # residue with the inserted residues plus itself
+            return (f"p.{three(wt_protein[0])}1delins"
+                    f"{''.join(three(a) for a in ins)}"
+                    f"{three(wt_protein[0])}")
         left = wt_protein[start - 1] if start > 0 else '-'
+        if start >= len(wt_protein):
+            # C-terminal insertion into a wild type without a trailing stop
+            # (protein truncated at the sequence end): replace the last
+            # residue with itself plus the inserted residues
+            return (f"p.{three(left)}{start}delins{three(left)}"
+                    f"{''.join(three(a) for a in ins)}")
         right = wt_protein[start] if start < len(wt_protein) else '-'
         return (f"p.{three(left)}{start}_{three(right)}{start + 1}"
                 f"ins{''.join(three(a) for a in ins)}")
@@ -925,29 +1197,23 @@ class HGVSConverter:
                      wt_cds: str, mut_cds: str, hgvs: str) -> str:
         _, var_type, pos1, pos2, var_seq = self.parse_hgvs(hgvs)
 
-        is_frameshift = False
-
-        if var_type in ['del', 'dup', 'ins']:
-            if pos2:
-                variant_length = pos2 - pos1 + 1
-            else:
-                variant_length = 1
-
-            if variant_length % 3 != 0:
-                is_frameshift = True
-        elif var_type == '>':
-            if '*' in mut_protein and len(mut_protein) < len(wt_protein):
-                is_frameshift = True
-
-        if not is_frameshift:
-            return "Express"
+        # net nucleotide change of the variant; used to map a mutant-cDNA
+        # coordinate back onto the reference transcript
+        if var_type == 'del':
+            net = -((pos2 - pos1 + 1) if pos2 else 1)
+        elif var_type == 'dup':
+            net = (pos2 - pos1 + 1) if pos2 else 1
+        elif var_type == 'ins':
+            net = len(var_seq or '')
+        elif var_type == 'delins':
+            deleted = (pos2 - pos1 + 1) if pos2 else 1
+            net = len(var_seq or '') - deleted
+        else:
+            net = 0
 
         stop_pos = mut_protein.find('*')
         if stop_pos == -1:
             return "Express"
-
-        if stop_pos <= 50:
-            return "NMDER1"
 
         found_id, _ = self._find_transcript(transcript_id)
         if not found_id:
@@ -973,7 +1239,48 @@ class HGVSConverter:
 
         total_len = sum(exon['end'] - exon['start'] + 1 for exon in exons)
 
-        cdna_stop_pos = cdna_cds_start + (stop_pos * 3) - 1
+        # The stop codon sits at mutant-CDS nucleotides stop_pos*3+1..+3.
+        # Map its first base back onto the reference cDNA in three segments:
+        # before the variant it is unchanged, inside the inserted stretch it
+        # resolves to the variant start, downstream it shifts by the variant's
+        # net length change.
+        if var_type == 'ins':
+            variant_start = region_start = pos1 + 1
+            region_len = len(var_seq or '')
+        elif var_type == 'dup':
+            duplicated = (pos2 - pos1 + 1) if pos2 else 1
+            variant_start = region_start = (pos2 if pos2 else pos1) + 1
+            region_len = duplicated
+        elif var_type == 'delins':
+            variant_start = region_start = pos1
+            region_len = len(var_seq or '')
+        else:                                       # pure deletion / substitution
+            variant_start, region_start, region_len = pos1, 0, 0
+        mut_stop_nt = stop_pos * 3 + 1
+        # note: a PTC inside a duplicated stretch maps back to the original
+        # copied position (offset within the copy); for an insertion or
+        # delins the inserted bases have no reference position and map to
+        # the variant start (an approximation near exon boundaries)
+        if mut_stop_nt < variant_start:
+            ref_cds_pos = mut_stop_nt               # the stop codon starts before the variant
+        elif mut_stop_nt < variant_start + region_len:
+            if var_type == 'dup':
+                ref_cds_pos = pos1 + (mut_stop_nt - variant_start)
+            else:
+                ref_cds_pos = region_start          # PTC created by the inserted bases
+        else:
+            ref_cds_pos = mut_stop_nt - net         # downstream: undo the net change
+        cdna_stop_pos = max(1, cdna_cds_start + ref_cds_pos - 1)
+
+        # a PTC maps strictly before the last codon of the reference CDS: a
+        # stop at the natural stop codon or beyond it in the 3'UTR (stop-loss,
+        # or a frameshift stop landing in the UTR) is not premature
+        cds_end_cdna = cdna_cds_start + len(wt_cds) - 1
+        if cdna_stop_pos > cds_end_cdna - 3:
+            return "Express"
+
+        if stop_pos < 50:
+            return "NMDER1"
 
         if cdna_stop_pos > total_len:
             return "NMD_target"
@@ -992,24 +1299,23 @@ class HGVSConverter:
         if exon_idx == len(exons) - 1:
             return "NMDER3"
 
-        if exon_idx == len(exons) - 2:
-            exon_len = exons[exon_idx]['end'] - exons[exon_idx]['start'] + 1
-            if strand == '+':
-                dist_to_exon_end = exons[exon_idx]['end'] - genomic_stop_pos
-            else:
-                dist_to_exon_end = genomic_stop_pos - exons[exon_idx]['start']
-
-            if dist_to_exon_end <= 50:
-                return "NMDER3"
-
+        exon = exons[exon_idx]
         if strand == '+':
-            next_exon_start = exons[exon_idx + 1]['start']
-            dist_to_next_splice = next_exon_start - genomic_stop_pos
+            dist_to_donor = exon['end'] - genomic_stop_pos
         else:
-            next_exon_end = exons[exon_idx + 1]['end']
-            dist_to_next_splice = genomic_stop_pos - next_exon_end
+            dist_to_donor = genomic_stop_pos - exon['start']
 
-        if dist_to_next_splice > 400:
+        if exon_idx == len(exons) - 2 and dist_to_donor <= 50:
+            return "NMDER3"
+
+        # NMD rule 2 (as in the original Perl implementation): the exon
+        # containing the PTC is longer than 400 nt and the PTC starts more
+        # than 400 nt upstream of the exon's 3' end (splice donor); both
+        # distances are measured within the exon, never across the intron.
+        # The penultimate-exon boundary rule below uses the same inclusive
+        # <= 50 nt convention as the Perl plugin.
+        exon_len = exon['end'] - exon['start'] + 1
+        if exon_len > 400 and dist_to_donor > 400:
             return "NMDER2"
 
         return "NMD_target"
@@ -1035,7 +1341,7 @@ class HGVSConverter:
         chrom = exons[0]['chrom']
         strand = exons[0]['strand']
 
-        chrom_clean = chrom.replace('chr', '')
+        chrom_clean = chrom[3:] if chrom.startswith('chr') else chrom
 
         if var_type == 'del':
             end_pos = pos2 if pos2 else pos1
@@ -1048,6 +1354,11 @@ class HGVSConverter:
 
             ref_start = min(genomic_pos_start, genomic_pos_end)
             ref_end = max(genomic_pos_start, genomic_pos_end)
+
+            if ref_end - ref_start + 1 != cdna_end_pos - cdna_pos1 + 1:
+                raise ValueError(
+                    "The deletion spans a splice junction; VCF conversion "
+                    "is not supported for variants crossing exons")
 
             ref_seq = self.fasta_reader.fetch_sequence(chrom, ref_start, ref_end)
 
@@ -1063,8 +1374,12 @@ class HGVSConverter:
                 alt_allele = prev_base
                 vcf_pos = ref_start - 1
             else:
-                ref_allele = ref_seq
-                alt_allele = '-'
+                # deletion at the very start of the chromosome: anchor on
+                # the base after the deleted segment instead ('-' is not a
+                # valid VCF allele)
+                next_base = self.fasta_reader.fetch_base(chrom, ref_end + 1)
+                ref_allele = ref_seq + next_base
+                alt_allele = next_base
                 vcf_pos = ref_start
 
         elif var_type == 'dup':
@@ -1077,6 +1392,11 @@ class HGVSConverter:
             ref_start = min(genomic_pos_start, genomic_pos_end)
             ref_end = max(genomic_pos_start, genomic_pos_end)
 
+            if ref_end - ref_start + 1 != cdna_end_pos - cdna_pos1 + 1:
+                raise ValueError(
+                    "The duplication spans a splice junction; VCF conversion "
+                    "is not supported for variants crossing exons")
+
             ref_seq = self.fasta_reader.fetch_sequence(chrom, ref_start, ref_end)
 
             ref_allele = ref_seq
@@ -1088,8 +1408,18 @@ class HGVSConverter:
                 raise ValueError("Insertion requires a sequence")
 
             _, genomic_pos, _ = self.cdna_to_genomic(found_id, cdna_pos1)
+            _, genomic_pos_next, _ = self.cdna_to_genomic(found_id, cdna_pos1 + 1)
 
-            current_base = self.fasta_reader.fetch_base(chrom, genomic_pos)
+            if abs(genomic_pos_next - genomic_pos) != 1:
+                raise ValueError(
+                    "The insertion site falls at a splice junction; VCF "
+                    "conversion is not supported for insertions crossing exons")
+
+            # the inserted bases sit between the two mapped positions; the
+            # VCF anchor is the lower genomic one
+            anchor_pos = min(genomic_pos, genomic_pos_next)
+
+            current_base = self.fasta_reader.fetch_base(chrom, anchor_pos)
 
             if strand == '-':
                 var_seq_forward = self.fasta_reader.get_reverse_complement(var_seq)
@@ -1098,7 +1428,7 @@ class HGVSConverter:
 
             ref_allele = current_base
             alt_allele = current_base + var_seq_forward
-            vcf_pos = genomic_pos
+            vcf_pos = anchor_pos
 
         elif var_type == '>':
             end_pos = pos2 if pos2 else pos1
@@ -1120,6 +1450,11 @@ class HGVSConverter:
             ref_allele = ref_seq
             alt_allele = var_seq_forward
             vcf_pos = ref_start
+
+        elif var_type == 'delins':
+            raise ValueError(
+                "VCF conversion is not supported for delins variants; "
+                "split the variant into its deletion and insertion parts")
 
         else:
             raise ValueError(f"Unsupported variant type: {var_type}")
@@ -1219,21 +1554,90 @@ class HGVSConverter:
                     if len(mut_protein) > 30:
                         print(f"  Mutant protein last 30aa: {mut_protein[-30:]}")
 
-            hgvsp = self.get_protein_change(wt_protein, mut_protein,
-                                            frameshift=self.is_frameshift_variant(hgvs))
-            if verbose:
-                print(f"  Protein change: {hgvsp}")
-
             nmd_class = self.classify_nmd(found_id, wt_protein, mut_protein,
                                           wt_cds_full, mut_cds_full, hgvs)
             if verbose:
                 print(f"  NMD class: {nmd_class}")
+
+            # reference codon range affected by an ins/delins/del: from the
+            # codon containing pos1 through the codon containing pos2.
+            # For an insertion the right flank is the codon after pos1
+            # (insertion between pos1 | pos1+1), and pos2 must be adjacent.
+            _, vt, p1, p2, _ = self.parse_hgvs(hgvs)
+            ref_codon_range = None
+            var_is_ins = False
+            if vt == 'ins':
+                if p2 and p2 != p1 + 1:
+                    raise ValueError(
+                        f"Invalid insertion {hgvs}: c.{p1}_{p2}ins requires "
+                        f"adjacent positions (c.{p1}_{p1 + 1}ins)")
+                if p1 % 3 == 0:
+                    # codon boundary: the plain ins naming with the two
+                    # flanking reference codons applies
+                    ref_codon_range = ((p1 + 2) // 3, ((p1 + 1) + 2) // 3)
+                    var_is_ins = True
+                else:
+                    # insertion inside a codon: codon pos1 is split, so the
+                    # protein-level change replaces that codon (delins); an
+                    # ins at pos_pos would be invalid HGVS
+                    codon = (p1 + 2) // 3
+                    ref_codon_range = (codon, codon)
+                    var_is_ins = False
+            elif vt in ('delins', 'del', 'dup'):
+                nt_last = p2 if p2 else p1
+                ref_codon_range = ((p1 + 2) // 3, (nt_last + 2) // 3)
+            # a variant that changes the translation initiation codon cannot
+            # be predicted at the protein level (HGVS: p.Met1?); no protein
+            # initiation means no NMD substrate. Judge by whether the variant
+            # actually alters reference CDS nucleotides 1..3:
+            # - a no-op change leaves the mutated CDS+3'UTR identical;
+            # - del deletes start-codon bases (even a tandem ATG deletion
+            #   removes the annotated start codon);
+            # - delins/substitution must also change the first codon;
+            # - ins/dup only matter when the insertion point splits the
+            #   start codon (after nt 1 or 2) and changes the first codon.
+            changed = mut_cds_full != mut_cds_with_utr
+            wt_start = wt_cds_full[:3].upper()
+            mut_start = mut_cds_full[:3].upper()
+            if not changed:
+                start_lost = False
+            elif vt == '>':
+                start_lost = p1 <= 3 and mut_start != wt_start
+            elif vt == 'del':
+                start_lost = p1 <= 3
+            elif vt == 'delins':
+                start_lost = p1 <= 3 and mut_start != wt_start
+            elif vt == 'ins':
+                start_lost = p1 <= 2 and mut_start != wt_start
+            elif vt == 'dup':
+                ins_point = p2 if p2 else p1
+                start_lost = ins_point <= 2 and mut_start != wt_start
+            else:
+                start_lost = False
+            if start_lost:
+                first_aa = (self.translator.get_amino_acid_three_letter(wt_protein[0])
+                            if wt_protein else 'Met')
+                hgvsp = f"p.{first_aa}1?"
+                nmd_class = 'Express'
+            else:
+                hgvsp = self.get_protein_change(wt_protein, mut_protein,
+                                                frameshift=self.is_frameshift_variant(hgvs),
+                                                affected_end=self._affected_end(hgvs),
+                                                cds_aa_len=len(wt_cds_full) // 3,
+                                                stop_premature=(nmd_class != 'Express'),
+                                                ref_codon_range=ref_codon_range,
+                                                var_is_ins=var_is_ins,
+                                                var_is_dup=(vt == 'dup'))
+            if verbose:
+                print(f"  Protein change: {hgvsp}")
 
             try:
                 vcf_result = self.get_vcf_info(hgvs, verbose)
             except Exception as e:
                 if verbose:
                     print(f"  VCF conversion failed: {e}")
+                else:
+                    print(f"  Warning: vcf_info not available for {hgvs}: {e}")
                 vcf_result = {
                     "chromosome": "",
                     "position": "",
@@ -1258,6 +1662,8 @@ class HGVSConverter:
                 print(f"  Error: {e}")
                 import traceback
                 traceback.print_exc()
+            else:
+                print(f"  Error: {hgvs}: {e}")
             return self._empty_result(hgvs)
 
 
@@ -1340,7 +1746,7 @@ def main(argv=None):
         epilog=(
             "Input: one or more HGVS strings as positional arguments and/or "
             "a file of HGVS entries (one per line, '#' for comments).\n"
-            "Output: --output DIR (default ./Result) -> one subfolder per "
+            "Output: --output DIR (default ./Result/nmdfs) -> one subfolder per "
             "query named after the query, each holding <query>.json; or "
             "--output FILE.json for a single query.\n\n"
             "Reference data auto-management:\n"
@@ -1360,8 +1766,8 @@ def main(argv=None):
     parser.add_argument("--input", "-i", metavar="FILE",
                         help="file with HGVS entries, one per line ('#' = comment); "
                              "may be combined with positional HGVS arguments")
-    parser.add_argument("--output", default="./Result",
-                        help="output directory (default ./Result): each query gets "
+    parser.add_argument("--output", default="./Result/nmdfs",
+                        help="output directory (default ./Result/nmdfs): each query gets "
                              "a subfolder named after the query; or a .json file "
                              "path for a single query")
     parser.add_argument("--gtf", help="GTF file path (with --fasta; overrides auto-download)")
@@ -1376,6 +1782,14 @@ def main(argv=None):
                         help="GTF parse cache directory (default: .cache next to the reference FASTA)")
 
     args = parser.parse_args(argv)
+
+    if args.input and not os.path.exists(args.input):
+        sys.exit(f"Error: input file not found: {args.input}")
+    if bool(args.gtf) != bool(args.fasta):
+        sys.exit("Error: --gtf and --fasta must be provided together")
+    for opt, path in (('--gtf', args.gtf), ('--fasta', args.fasta)):
+        if path and not os.path.exists(path):
+            sys.exit(f"Error: file not found ({opt}): {path}")
 
     queries = _collect_queries(args.hgvs, args.input)
     if not queries:
@@ -1409,6 +1823,7 @@ def main(argv=None):
     results = []
     failures = 0
     total = len(queries)
+    used_paths = set()
     for idx, hgvs in enumerate(queries, 1):
         key = 'custom' if (args.gtf or args.fasta) else _ref_key(hgvs)
         if key not in converters:
@@ -1424,6 +1839,18 @@ def main(argv=None):
         result = converters[key].convert(hgvs, args.verbose)
         duration = time.time() - started
         out_path = _resolve_output(args.output, hgvs, multi)
+        path_key = os.path.normcase(out_path)
+        if path_key in used_paths:
+            # two different queries can sanitize to the same file name
+            # (e.g. ':' and '_'); disambiguate with a short hash
+            tag = hashlib.md5(hgvs.encode('utf-8')).hexdigest()[:6]
+            folder = os.path.dirname(out_path)
+            root, ext = os.path.splitext(os.path.basename(out_path))
+            parent = os.path.dirname(folder)
+            new_folder = os.path.join(parent, os.path.basename(folder) + '_' + tag)
+            out_path = os.path.join(new_folder, root + '_' + tag + ext)
+            path_key = os.path.normcase(out_path)
+        used_paths.add(path_key)
         _write_json(result, out_path, quiet=multi)
         ok = result.get('hgvsc') != '-'
         nmder = result.get('nmder', '?')
@@ -1463,8 +1890,8 @@ def main(argv=None):
             cprint(f"  {r['hgvs']:<{query_w}}  {r['nmder']:<{nmd_w}}   "
                    f"{r['time']:>8.2f}{mark}", 'success' if r['ok'] else 'error')
     cprint(f"Full log saved to: {log_file}", 'white')
-    return 0
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
