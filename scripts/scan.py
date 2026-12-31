@@ -498,7 +498,10 @@ def main(argv=None):
         sequences = load_sequences(args.input, logger)
     except ValueError as e:
         sys.exit(f"Error: {e}")
-    scan = partial(scan_sequences_batch, sequences, slide_step=args.step)
+    def make_scan(seqs):
+        return partial(scan_sequences_batch, seqs, slide_step=args.step)
+
+    scan = make_scan(sequences)
 
     results = []
     for task in tasks:
@@ -507,7 +510,8 @@ def main(argv=None):
             results.append(run_task(sequences, task, start, end, args.wstep,
                                     args.mode, points, args.output, args.input,
                                     scan, logger, log_file,
-                                    mode_value=mode_value))
+                                    mode_value=mode_value,
+                                    scan_factory=make_scan))
         except ValueError as e:
             sys.exit(f"Error: {e}")
 

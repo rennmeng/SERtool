@@ -610,23 +610,20 @@ ScanFunction = Callable[[List[str], int, int], Iterable[Hit]]
 
 
 def _log_hms_coverage(logger: logging.Logger, configs: List[Tuple[int, int]],
-                      retained: List[Tuple[int, int]], mode: str,
+                      max_window_per_hit: Dict[int, int], mode: str,
                       start_window: int, end_window: int, window_step: int,
                       k: Optional[float], b: Optional[float]) -> None:
-    """Log the retained (window, hit) configs per hit threshold."""
-    by_hit: Dict[int, List[int]] = defaultdict(list)
-    for w, h in retained:
-        by_hit[h].append(w)
+    """Log which window sizes each surviving (window, hit) config covers."""
     items = []
-    for h in sorted(by_hit):
+    for h in sorted(max_window_per_hit):
+        max_w = max_window_per_hit[h]
         if mode == 'formula':
             covered_ws = [w for w in range(start_window, end_window + 1, window_step)
                           if window_to_hit(w, k, b) == h]
         else:
             covered_ws = [w for w, hit in configs if hit == h]
         covered_str = ",".join(f"W{w}" for w in sorted(covered_ws))
-        kept_str = ",".join(f"W{w}" for w in sorted(by_hit[h]))
-        items.append(f"H{h}:{kept_str} ({covered_str})")
+        items.append(f"W{max_w}:H{h:<2} ({covered_str})")
     logger.info("Max-Window Coverage Strategy (HMS):")
     for i in range(0, len(items), 4):
         logger.info("   " + "  ".join(items[i:i + 4]))
@@ -644,12 +641,16 @@ def run_task(sequences: Dict[str, str],
              scan: ScanFunction,
              logger: logging.Logger,
              log_file: str,
-             mode_value: Optional[float] = None) -> Dict[str, Any]:
+             mode_value: Optional[float] = None,
+             scan_factory: Optional[Callable[[Dict[str, str]], ScanFunction]] = None) -> Dict[str, Any]:
     """Scan all sequences for one pattern task and export the Excel report.
 
     `scan` is the engine-specific scanner: scan(words, window_size, min_hit)
     must yield Hit records. `mode_value` carries the --score threshold (score
     mode) or --ratio ratio (proportion mode); it is unused otherwise.
+    `scan_factory` builds a scanner for a subset of sequences; when HMS keeps
+    fewer configurations than generated, matched sequences are re-scanned
+    with every configuration so the final report is complete.
     """
     # de-duplicate while keeping order: 'A-A' yields a single A word, so
     # the hit count and the scoring pattern set stay consistent
@@ -721,70 +722,83 @@ def run_task(sequences: Dict[str, str],
         raise ValueError(f"Unknown mode: {mode}")
     logger.info(f"Generated {len(configs)} configurations")
 
-    # Max-window coverage strategy: for each hit threshold keep only the
-    # largest window requiring it that still fits a sequence in the dataset.
-    # For each distinct sequence length L, the largest config with window
-    # <= L is retained for every hit threshold, so short sequences are not
-    # missed (the single global max would drop the smaller windows they
-    # need). Fix mode is exempt: the user names exact (hit, window) pairs
-    # and every one must be scanned.
     if mode == 'fix':
         final_configs = sorted(set(configs), key=lambda x: (x[0], x[1]))
         logger.info(f"Scanning {len(final_configs)} configs "
                     "(fix mode; all pairs scanned)")
     else:
-        seq_lengths = sorted({len(s) for s in sequences.values()})
-        max_len = seq_lengths[-1] if seq_lengths else 0
-        by_hit: Dict[int, List[int]] = defaultdict(list)
+        # Max-window coverage strategy: for each hit threshold keep only the
+        # largest window requiring it, then sort by window size.
+        max_window_per_hit: Dict[int, int] = defaultdict(int)
         for w, h in configs:
-            if w <= max_len:
-                by_hit[h].append(w)
-        kept = set()
-        for h, ws in by_hit.items():
-            ws = sorted(set(ws))
-            j = -1
-            for L in seq_lengths:
-                while j + 1 < len(ws) and ws[j + 1] <= L:
-                    j += 1
-                if j >= 0:
-                    kept.add((ws[j], h))
-                if L >= ws[-1]:
-                    break
-        final_configs = sorted(kept, key=lambda x: (x[0], x[1]))
+            if w > max_window_per_hit[h]:
+                max_window_per_hit[h] = w
 
-        _log_hms_coverage(logger, configs, final_configs, mode,
+        final_configs = [(max_window_per_hit[h], h)
+                         for h in sorted(max_window_per_hit)]
+        final_configs.sort(key=lambda x: x[0])
+
+        _log_hms_coverage(logger, configs, max_window_per_hit, mode,
                           start_window, end_window, window_step, k, b)
         logger.info(f"Scanning {len(final_configs)} configs (was {len(configs)})")
+
+    all_configs = sorted(set(configs), key=lambda x: (x[0], x[1]))
+
+    def collect_hits(scanner: ScanFunction, cfg_list: List[Tuple[int, int]],
+                     result_map: Dict[str, Any], desc: str) -> None:
+        for w, h in tqdm(cfg_list,
+                         desc=desc,
+                         unit="config",
+                         ncols=100,
+                         colour='green',
+                         leave=True,
+                         file=sys.stdout):
+            for hit in scanner(words, w, h):
+                gene_name = hit.gene_name
+                entry = result_map.setdefault(
+                    gene_name, {'Sequence': sequences[gene_name],
+                                'Matched Windows': []})
+                entry['Matched Windows'].append(MatchedWindow(
+                    start=hit.window_start + 1,
+                    end=hit.window_end,
+                    sequence=hit.window_sequence,
+                    size=hit.window_size,
+                    hit_count=hit.hit_count))
 
     unique_sequences: Dict[str, Any] = {}
     task_start = time.time()
     start_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     logger.info(f"[{start_time_str}] Starting task: {task_words}")
+    collect_hits(scan, final_configs, unique_sequences,
+                 f"Scanning '{task_words}'")
 
-    for w, h in tqdm(final_configs,
-                     desc=f"Scanning '{task_words}'",
-                     unit="config",
-                     ncols=100,
-                     colour='green',
-                     leave=True,
-                     file=sys.stdout):
-        for hit in scan(words, w, h):
-            gene_name = hit.gene_name
-            entry = unique_sequences.setdefault(
-                gene_name, {'Sequence': sequences[gene_name], 'Matched Windows': []})
-            entry['Matched Windows'].append(MatchedWindow(
-                start=hit.window_start + 1,
-                end=hit.window_end,
-                sequence=hit.window_sequence,
-                size=hit.window_size,
-                hit_count=hit.hit_count))
+    report_configs = final_configs
+    if (len(final_configs) < len(all_configs) and unique_sequences
+            and scan_factory is not None):
+        candidate_sequences = {name: sequences[name]
+                               for name in unique_sequences
+                               if name in sequences}
+        if candidate_sequences:
+            logger.info(
+                f"HMS matched {len(candidate_sequences)} sequence(s); "
+                f"re-scanning them with all {len(all_configs)} configurations "
+                f"for the final results ...")
+            rescan_start = time.time()
+            rescan = scan_factory(candidate_sequences)
+            rescanned: Dict[str, Any] = {}
+            collect_hits(rescan, all_configs, rescanned,
+                         f"Re-scanning '{task_words}'")
+            unique_sequences = rescanned
+            report_configs = all_configs
+            logger.info("Full-configuration re-scan finished in %.2fs"
+                        % (time.time() - rescan_start))
 
     task_time = time.time() - task_start
     end_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     genes_found = len(unique_sequences)
 
     save_to_excel(unique_sequences, excel_file, pattern_length=pattern_length,
-                  all_words=words, logger=logger, configs=final_configs)
+                  all_words=words, logger=logger, configs=report_configs)
 
     logger.info(f"[{end_time_str}] Task '{task_words}' completed!")
     logger.info(f"Found {genes_found} unique genes")

@@ -67,7 +67,7 @@ Wildcard `.` consumes one residue character per position. It does not skip a pos
 
 #### Choosing thresholds
 
-All modes except `fix` define thresholds for every window size from `--start` to `--end` (step `--wstep`); a window qualifies if its number of motif matches (overlaps included) reaches the model's threshold. To save scan time a max-window coverage strategy then keeps, for each hit threshold and each sequence length present in the input, only the largest window that fits that sequence; smaller windows sharing the same threshold are covered by it and are not scanned separately (`fix` mode keeps every pair).
+All modes except `fix` define thresholds for every window size from `--start` to `--end` (step `--wstep`); a window qualifies if its number of motif matches (overlaps included) reaches the model's threshold. To save scan time a max-window coverage strategy scans only the largest window for each hit threshold over the full dataset; sequences with hits are then re-scanned with all window/hit configurations so the reports include matches from every configuration (`fix` mode keeps every pair).
 
 - **formula**: linear model `window = k·hit + b` fitted from the `--point` pairs.
 - **fix**: scans exactly the (hit, window) pairs given (no max-window reduction); `--start/--end/--wstep` are ignored.
@@ -147,10 +147,12 @@ Merging matters: in `QQQQEEEEEEEQ` (pattern `E`), the matched windows `1-10` and
 ### Subcommand: nmdfs (HGVS frameshift annotation)
 
 ```bash
-python sertool.py nmdfs HGVS [HGVS ...] [--input FILE] [--output DIR] [--download] [--gtf FILE --fasta FILE] [--data-dir DIR] [--verbose] [--force-reparse] [--cache-dir DIR]
+python sertool.py nmdfs HGVS [HGVS ...] [--input FILE] [--output DIR] [--species human|mouse] [--download] [--gtf FILE --fasta FILE] [--data-dir DIR] [--verbose] [--force-reparse] [--cache-dir DIR]
 ```
 
 An offline pipeline: parses the transcript structure from a GTF file and the genome from an indexed FASTA (pyfaidx), splices the exons in silico and applies the HGVS variant to the CDS + 3′UTR sequence, re-translates, and classifies the NMD effect locally. No network access is needed at run time.
+
+**Species**: `--species human` (default) or `--species mouse`. Mouse uses RefSeq GRCm39 (`GCF_000001635.27`) for `NM_*/NR_*` transcripts and GENCODE vM36 GRCm39 for everything else; the reference files download on first use and are cached exactly like the human ones. Transcript IDs are species-specific (mouse `Actb` is `NM_007393.5`), so pass mouse transcripts with `--species mouse` and human transcripts with the default.
 
 **Input**: one or more HGVS strings and/or a file of HGVS entries (one per line, `#` for comments) via `--input FILE`:
 
@@ -178,7 +180,7 @@ For a single query, `--output out.json` writes a file directly.
 - `--download` skips the question; `--data-dir` stores them elsewhere; `--gtf FILE --fasta FILE` (both together) point at existing files.
 - The first conversion of a new GTF builds a parse cache next to the reference FASTA (`<fasta_dir>/.cache`, overridable with `--cache-dir`); later conversions load instantly.
 
-**JSON fields**: `input_hgvs`, `gene_name`, `hgvsc`, `hgvsp` (protein change in HGVS p. notation), `vcf_info` (chromosome/position/ref/alt derived from the reference), `wildtype_cds`, `wildtype_protein`, `mutant_cds`, `mutant_protein`, `nmder`. `wildtype_protein` and `mutant_protein` include the terminal stop as `*`. `vcf_info` is left empty (with a warning printed) when the variant cannot be expressed as a single VCF record (delins variants and variants crossing a splice junction). All descriptions are tool-derived predictions and are therefore reported without the HGVS parentheses (i.e. `p.Phe508del`, not `p.(Phe508del)`). Variants that change the translation initiation codon are reported as `p.Met1?` (HGVS start-lost, protein product unknown) with `nmder` `Express`; N-terminal changes that leave the start codon intact are described from the mutant protein sequence.
+**JSON fields**: `input_hgvs`, `gene_name`, `hgvsc`, `hgvsp` (protein change in HGVS p. notation), `vcf_info` (chromosome/position/ref/alt derived from the reference), `reference_cds`, `reference_protein`, `alternative_cds`, `alternative_protein`, `nmder`. `reference_protein` and `alternative_protein` include the terminal stop as `*`. `vcf_info` is left empty (with a warning printed) when the variant cannot be expressed as a single VCF record (delins variants and variants crossing a splice junction). All descriptions are tool-derived predictions and are therefore reported without the HGVS parentheses (i.e. `p.Phe508del`, not `p.(Phe508del)`). Variants that change the translation initiation codon are reported as `p.Met1?` (HGVS start-lost, protein product unknown) with `nmder` `Express`; N-terminal changes that leave the start codon intact are described from the alternative protein sequence.
 
 **`nmder` values**: `NMDER1` (PTC within the first 50 aa), `NMDER2` (PTC > 400 nt from the next splice site), `NMDER3` (PTC in the last exon or the last 50 nt of the penultimate exon), `NMD_target` (NMD-sensitive), `Express` (no PTC, including in-frame variants and substitutions that do not create a premature stop). Any variant class creating a PTC is classified, not only frameshifts. A PTC inside an inserted or duplicated stretch is attributed to the variant breakpoint (duplicated bases are mapped back by their offset); this is an approximation that only matters near exon boundaries.
 
@@ -201,7 +203,7 @@ example/                  runnable examples (run_scan_examples.py, run_nmd_examp
 
 ## Dataset
 
-We generated a dataset of HGVS frameshift sequences and developed a web-based tool for analysis, both of which are available at https://www.sertool.net. The dataset was processed, filtered, and standardized to construct a comprehensive collection of mutation sequences for downstream analysis of repetitive motifs and functional impact assessment. VCF files were obtained by August 2, 2025.
+We generated a dataset of HGVS frameshift sequences and developed a web-based tool for analysis, both of which are available at https://www.sertool.net. The dataset was processed, filtered, and standardized to construct a comprehensive collection of variant sequences for downstream analysis of repetitive motifs and functional impact assessment. VCF files were obtained by August 2, 2025.
 
 ## About
 

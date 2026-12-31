@@ -13,9 +13,14 @@ Reference data (auto-managed, stored in the package's own data/ directory):
   - At run time the tool first checks whether the needed reference files
     exist in data/;
   - if --gtf/--fasta are not given and the files are missing, it asks
-    whether to download them from the official sources:
-      NM_*/NR_* transcripts -> RefSeq (GCF_000001405.40_GRCh38.p14, NCBI)
-      everything else       -> GENCODE v49 GRCh38 primary assembly (EBI)
+    whether to download them from the official sources. --species selects
+    the species (default human):
+      human (default): NM_*/NR_* -> RefSeq (GCF_000001405.40_GRCh38.p14)
+                       everything else -> GENCODE v49 GRCh38 primary
+                       assembly (EBI)
+      mouse (--species mouse): NM_*/NR_* -> RefSeq (GCF_000001635.27_GRCm39)
+                       everything else -> GENCODE vM36 GRCm39 primary
+                       assembly (EBI)
   - downloaded once and reused forever; or provide existing files via
     --gtf/--fasta;
   - the first conversion of a new GTF builds a pickle cache stored next
@@ -24,7 +29,7 @@ Reference data (auto-managed, stored in the package's own data/ directory):
 
 Output JSON fields:
   input_hgvs, gene_name, hgvsc, hgvsp, vcf_info,
-  wildtype_cds, wildtype_protein, mutant_cds, mutant_protein, nmder
+  reference_cds, reference_protein, alternative_cds, alternative_protein, nmder
 nmder values: NMDER1 / NMDER2 / NMDER3 / NMD_target / Express
 """
 
@@ -59,6 +64,8 @@ except ImportError:  # direct execution: python scripts/nmdframeshift.py
 DATA_DIR_NAME = 'data'
 
 GENCODE_SET = {
+    'kind': 'GENCODE',
+    'assembly': 'GRCh38',
     'label': 'GENCODE v49 GRCh38 primary assembly',
     'gtf_name': 'gencode.v49.primary_assembly.annotation.gtf.gz',
     'fasta_name': 'GRCh38.primary_assembly.genome.fa',
@@ -67,12 +74,38 @@ GENCODE_SET = {
     'approx_mb': 1000,   # gtf.gz ~50MB + genome ~3.3GB unpacked (~1GB download)
 }
 REFSEQ_SET = {
+    'kind': 'RefSeq',
+    'assembly': 'GRCh38',
     'label': 'RefSeq GRCh38.p14 (GCF_000001405.40)',
     'gtf_name': 'GCF_000001405.40_GRCh38.p14_genomic.gtf.gz',
     'fasta_name': 'GCF_000001405.40_GRCh38.p14_genomic.fna',
     'gtf_url': 'https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/405/GCF_000001405.40_GRCh38.p14/GCF_000001405.40_GRCh38.p14_genomic.gtf.gz',
     'fasta_url': 'https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/405/GCF_000001405.40_GRCh38.p14/GCF_000001405.40_GRCh38.p14_genomic.fna.gz',
     'approx_mb': 1000,   # gtf.gz ~40MB + genome ~3.3GB unpacked (~1GB download)
+}
+MOUSE_GENCODE_SET = {
+    'kind': 'GENCODE',
+    'assembly': 'GRCm39',
+    'label': 'GENCODE vM36 GRCm39 primary assembly',
+    'gtf_name': 'gencode.vM36.primary_assembly.annotation.gtf.gz',
+    'fasta_name': 'GRCm39.primary_assembly.genome.fa',
+    'gtf_url': 'https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_mouse/release_M36/gencode.vM36.primary_assembly.annotation.gtf.gz',
+    'fasta_url': 'https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_mouse/release_M36/GRCm39.primary_assembly.genome.fa.gz',
+    'approx_mb': 850,    # gtf.gz ~37MB + genome ~2.7GB unpacked (~800MB download)
+}
+MOUSE_REFSEQ_SET = {
+    'kind': 'RefSeq',
+    'assembly': 'GRCm39',
+    'label': 'RefSeq GRCm39 (GCF_000001635.27)',
+    'gtf_name': 'GCF_000001635.27_GRCm39_genomic.gtf.gz',
+    'fasta_name': 'GCF_000001635.27_GRCm39_genomic.fna',
+    'gtf_url': 'https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/635/GCF_000001635.27_GRCm39/GCF_000001635.27_GRCm39_genomic.gtf.gz',
+    'fasta_url': 'https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/635/GCF_000001635.27_GRCm39/GCF_000001635.27_GRCm39_genomic.fna.gz',
+    'approx_mb': 900,    # gtf.gz ~35MB + genome ~2.7GB unpacked (~850MB download)
+}
+REFERENCE_SETS = {
+    'human': {'refseq': REFSEQ_SET, 'gencode': GENCODE_SET},
+    'mouse': {'refseq': MOUSE_REFSEQ_SET, 'gencode': MOUSE_GENCODE_SET},
 }
 
 
@@ -155,7 +188,7 @@ def _ref_key(hgvs: str) -> str:
 
 def _ensure_one(spec: Dict, data_dir: str, download: bool) -> Tuple[str, str]:
     """Check one reference set in data/, ask/download if missing."""
-    label = 'RefSeq' if spec is REFSEQ_SET else 'GENCODE'
+    label = spec['kind']
     os.makedirs(data_dir, exist_ok=True)
     gtf_path = os.path.join(data_dir, spec['gtf_name'])
     fasta_path = os.path.join(data_dir, spec['fasta_name'])
@@ -164,7 +197,7 @@ def _ensure_one(spec: Dict, data_dir: str, download: bool) -> Tuple[str, str]:
         print(f"  ✓ {label} reference files ready ({data_dir})")
         return gtf_path, fasta_path
 
-    print(f"  ✗ {label} GRCh38 reference files not found:")
+    print(f"  ✗ {label} {spec['assembly']} reference files not found:")
     print(f"    {gtf_path}")
     print(f"    {fasta_path}")
 
@@ -173,9 +206,9 @@ def _ensure_one(spec: Dict, data_dir: str, download: bool) -> Tuple[str, str]:
             sys.exit("Error: cannot confirm the download in a non-interactive "
                      "environment. Re-run with --download, or provide existing "
                      "files via --gtf/--fasta.")
-        ans = input(f"  Download the {label} GRCh38 reference files now "
-                    f"(~{spec['approx_mb']} MB, downloaded once and reused)? "
-                    "[Y/n]: ")
+        ans = input(f"  Download the {label} {spec['assembly']} reference "
+                    f"files now (~{spec['approx_mb']} MB, downloaded once "
+                    f"and reused)? [Y/n]: ")
         if ans.strip().lower() in ('n', 'no'):
             sys.exit("Error: reference files were not fetched. Re-run with "
                      "--download to download them, or provide existing files "
@@ -200,22 +233,24 @@ def _ensure_one(spec: Dict, data_dir: str, download: bool) -> Tuple[str, str]:
 
 def ensure_references(queries: List[str], data_dir: str, download: bool = False,
                       gtf_override: Optional[str] = None,
-                      fasta_override: Optional[str] = None) -> Dict[str, Tuple[str, str]]:
+                      fasta_override: Optional[str] = None,
+                      species: str = 'human') -> Dict[str, Tuple[str, str]]:
     """Make sure reference files are ready for all queries.
 
-    Returns {key: (gtf, fasta)} where key is 'custom' when --gtf/--fasta
-    were given, otherwise 'refseq' / 'gencode' for the sets actually needed
-    by the query list (NM_*/NR_* -> RefSeq, everything else -> GENCODE).
+    species selects the reference registry ('human' or 'mouse'). Returns
+    {key: (gtf, fasta)} where key is 'custom' when --gtf/--fasta were
+    given, otherwise 'refseq' / 'gencode' for the sets actually needed by
+    the query list (NM_*/NR_* -> RefSeq, everything else -> GENCODE).
     """
     if gtf_override or fasta_override:
         if not (gtf_override and fasta_override):
             sys.exit("Error: --gtf and --fasta must be provided together")
         return {'custom': (gtf_override, fasta_override)}
 
+    sets = REFERENCE_SETS[species]
     refs: Dict[str, Tuple[str, str]] = {}
     for key in sorted({_ref_key(q) for q in queries}):
-        spec = REFSEQ_SET if key == 'refseq' else GENCODE_SET
-        refs[key] = _ensure_one(spec, data_dir, download)
+        refs[key] = _ensure_one(sets[key], data_dir, download)
     return refs
 
 
@@ -585,10 +620,14 @@ class ProteinTranslator:
 
 
 class HGVSConverter:
-    def __init__(self, gtf_parser: GTFExonParser, fasta_reader: FastaReader):
+    def __init__(self, gtf_parser: GTFExonParser, fasta_reader: FastaReader,
+                 species_note: str = ''):
         self.gtf_parser = gtf_parser
         self.fasta_reader = fasta_reader
         self.translator = ProteinTranslator()
+        # appended to transcript-not-found errors; non-empty for non-human
+        # species so a human transcript id gets an actionable hint
+        self.species_note = species_note
 
     def parse_hgvs(self, hgvs: str) -> Tuple[str, str, int, Optional[int], Optional[str]]:
         patterns = [
@@ -701,11 +740,11 @@ class HGVSConverter:
     def cdna_to_genomic(self, transcript_id: str, cdna_pos: int) -> Tuple[str, int, str]:
         found_id, _ = self._find_transcript(transcript_id)
         if not found_id:
-            raise ValueError(f"Transcript {transcript_id} not found")
+            raise ValueError(f"Transcript {transcript_id} not found{self.species_note}")
 
         exons = self.gtf_parser.get_exons(found_id)
         if not exons:
-            raise ValueError(f"Transcript {found_id} not found")
+            raise ValueError(f"Transcript {found_id} not found{self.species_note}")
 
         strand = exons[0]['strand']
         cumulative = 0
@@ -728,11 +767,11 @@ class HGVSConverter:
     def get_transcript_sequence(self, transcript_id: str, start: int = 1, end: Optional[int] = None) -> str:
         found_id, _ = self._find_transcript(transcript_id)
         if not found_id:
-            raise ValueError(f"Transcript {transcript_id} not found")
+            raise ValueError(f"Transcript {transcript_id} not found{self.species_note}")
 
         exons = self.gtf_parser.get_exons(found_id)
         if not exons:
-            raise ValueError(f"Transcript {found_id} not found")
+            raise ValueError(f"Transcript {found_id} not found{self.species_note}")
 
         total_len = sum(exon['end'] - exon['start'] + 1 for exon in exons)
         if end is None:
@@ -1193,10 +1232,34 @@ class HGVSConverter:
         return (f"p.{three(left)}{start}_{three(right)}{start + 1}"
                 f"ins{''.join(three(a) for a in ins)}")
 
-    def classify_nmd(self, transcript_id: str, wt_protein: str, mut_protein: str,
-                     wt_cds: str, mut_cds: str, hgvs: str) -> str:
-        _, var_type, pos1, pos2, var_seq = self.parse_hgvs(hgvs)
+    def _stop_relation(self, found_id: str, hgvs: str,
+                       wt_protein: str, mut_protein: str,
+                       wt_cds: str) -> Tuple[str, int, Optional[int], Optional[int]]:
+        """Map the mutant stop codon onto the reference transcript.
 
+        Returns (relation, stop_pos, cdna_stop_pos, native_stop_cdna).
+        relation is:
+          'none'       no stop codon found in the mutant sequence
+          'native'     stop maps to the native stop position (including
+                       in-frame indels that shift the protein length)
+          'premature'  stop maps before the native stop
+          'downstream' stop maps after the native stop (frameshift
+                       readthrough into the 3'UTR, or stop-loss)
+          'unknown'    transcript/CDS data unavailable for mapping
+        """
+        stop_pos = mut_protein.find('*')
+        if stop_pos == -1:
+            return 'none', -1, None, None
+
+        exons = self.gtf_parser.get_exons(found_id)
+        info = self.gtf_parser.get_transcript_info(found_id)
+        if not exons or not info or not info.get('cds'):
+            return 'unknown', stop_pos, None, None
+        cdna_cds_start = self._get_cds_start_in_cdna(found_id)
+        if cdna_cds_start == 0:
+            return 'unknown', stop_pos, None, None
+
+        _, var_type, pos1, pos2, var_seq = self.parse_hgvs(hgvs)
         # net nucleotide change of the variant; used to map a mutant-cDNA
         # coordinate back onto the reference transcript
         if var_type == 'del':
@@ -1210,34 +1273,6 @@ class HGVSConverter:
             net = len(var_seq or '') - deleted
         else:
             net = 0
-
-        stop_pos = mut_protein.find('*')
-        if stop_pos == -1:
-            return "Express"
-
-        found_id, _ = self._find_transcript(transcript_id)
-        if not found_id:
-            return "NMD_target"
-
-        exons = self.gtf_parser.get_exons(found_id)
-        if not exons:
-            return "NMD_target"
-
-        info = self.gtf_parser.get_transcript_info(found_id)
-        if not info:
-            return "NMD_target"
-
-        cds_regions = info.get('cds', [])
-        if not cds_regions:
-            return "NMD_target"
-
-        strand = exons[0]['strand']
-
-        cdna_cds_start = self._get_cds_start_in_cdna(found_id)
-        if cdna_cds_start == 0:
-            return "NMD_target"
-
-        total_len = sum(exon['end'] - exon['start'] + 1 for exon in exons)
 
         # The stop codon sits at mutant-CDS nucleotides stop_pos*3+1..+3.
         # Map its first base back onto the reference cDNA in three segments:
@@ -1272,12 +1307,61 @@ class HGVSConverter:
             ref_cds_pos = mut_stop_nt - net         # downstream: undo the net change
         cdna_stop_pos = max(1, cdna_cds_start + ref_cds_pos - 1)
 
-        # a PTC maps strictly before the last codon of the reference CDS: a
-        # stop at the natural stop codon or beyond it in the 3'UTR (stop-loss,
-        # or a frameshift stop landing in the UTR) is not premature
-        cds_end_cdna = cdna_cds_start + len(wt_cds) - 1
-        if cdna_stop_pos > cds_end_cdna - 3:
+        wt_stop_idx = wt_protein.find('*')
+        if wt_stop_idx != -1:
+            native_stop_cdna = cdna_cds_start + wt_stop_idx * 3
+        else:
+            native_stop_cdna = cdna_cds_start + max(len(wt_cds) - 3, 0)
+
+        if cdna_stop_pos < native_stop_cdna:
+            relation = 'premature'
+        elif cdna_stop_pos == native_stop_cdna:
+            relation = 'native'
+        else:
+            relation = 'downstream'
+        return relation, stop_pos, cdna_stop_pos, native_stop_cdna
+
+    def classify_nmd(self, transcript_id: str, wt_protein: str, mut_protein: str,
+                     wt_cds: str, mut_cds: str, hgvs: str) -> str:
+        stop_pos = mut_protein.find('*')
+        if stop_pos == -1:
             return "Express"
+
+        found_id, _ = self._find_transcript(transcript_id)
+        if not found_id:
+            return "NMD_target"
+
+        exons = self.gtf_parser.get_exons(found_id)
+        if not exons:
+            return "NMD_target"
+
+        info = self.gtf_parser.get_transcript_info(found_id)
+        if not info:
+            return "NMD_target"
+
+        cds_regions = info.get('cds', [])
+        if not cds_regions:
+            return "NMD_target"
+
+        strand = exons[0]['strand']
+
+        cdna_cds_start = self._get_cds_start_in_cdna(found_id)
+        if cdna_cds_start == 0:
+            return "NMD_target"
+
+        total_len = sum(exon['end'] - exon['start'] + 1 for exon in exons)
+
+        relation, stop_pos, cdna_stop_pos, _ = self._stop_relation(
+            found_id, hgvs, wt_protein, mut_protein, wt_cds)
+        # native stop (including in-frame indels that shift the protein
+        # length) means no new termination codon was created; downstream
+        # stops (frameshift readthrough into the 3'UTR, stop-loss) are still
+        # classified by their exon position below, so a last-exon readthrough
+        # stop is NMDER3 rather than Express
+        if relation in ('none', 'native'):
+            return "Express"
+        if relation == 'unknown' or cdna_stop_pos is None:
+            return "NMD_target"
 
         if stop_pos < 50:
             return "NMDER1"
@@ -1325,7 +1409,7 @@ class HGVSConverter:
 
         found_id, version_removed = self._find_transcript(transcript_id)
         if not found_id:
-            raise ValueError(f"Transcript {transcript_id} not found")
+            raise ValueError(f"Transcript {transcript_id} not found{self.species_note}")
 
         cdna_cds_start = self._get_cds_start_in_cdna(found_id)
         if cdna_cds_start == 0:
@@ -1336,7 +1420,7 @@ class HGVSConverter:
 
         exons = self.gtf_parser.get_exons(found_id)
         if not exons:
-            raise ValueError(f"Transcript {found_id} not found")
+            raise ValueError(f"Transcript {found_id} not found{self.species_note}")
 
         chrom = exons[0]['chrom']
         strand = exons[0]['strand']
@@ -1479,10 +1563,10 @@ class HGVSConverter:
                 "ref": "",
                 "alt": ""
             },
-            "wildtype_cds": "",
-            "wildtype_protein": "",
-            "mutant_cds": "",
-            "mutant_protein": "",
+            "reference_cds": "",
+            "reference_protein": "",
+            "alternative_cds": "",
+            "alternative_protein": "",
             "nmder": ""
         }
 
@@ -1514,45 +1598,45 @@ class HGVSConverter:
 
             total_len = sum(exon['end'] - exon['start'] + 1 for exon in exons)
 
-            # wild-type CDS sequence (including the stop codon)
+            # reference CDS sequence (including the stop codon)
             wt_cds_full = self.get_cds_sequence(found_id, include_utr=False)
             if verbose:
                 print(f"  Transcript total length: {total_len} bp")
-                print(f"  WT CDS length: {len(wt_cds_full)} bp")
+                print(f"  Reference CDS length: {len(wt_cds_full)} bp")
                 if len(wt_cds_full) > 0:
-                    print(f"  WT CDS first 60bp: {wt_cds_full[:60]}")
-                    print(f"  WT CDS last 60bp: {wt_cds_full[-60:]}")
+                    print(f"  Reference CDS first 60bp: {wt_cds_full[:60]}")
+                    print(f"  Reference CDS last 60bp: {wt_cds_full[-60:]}")
 
-            # translate the wild-type sequence
+            # translate the reference sequence
             wt_protein, wt_cds_translated = self.translator.translate(wt_cds_full)
             if verbose:
-                print(f"  WT protein length: {len(wt_protein)} aa")
+                print(f"  Reference protein length: {len(wt_protein)} aa")
                 if len(wt_protein) > 0:
-                    print(f"  WT protein first 30aa: {wt_protein[:30]}")
+                    print(f"  Reference protein first 30aa: {wt_protein[:30]}")
                     if len(wt_protein) > 30:
-                        print(f"  WT protein last 30aa: {wt_protein[-30:]}")
+                        print(f"  Reference protein last 30aa: {wt_protein[-30:]}")
                     if wt_protein.endswith('*'):
-                        print("  ✓ WT protein ends with a stop codon")
+                        print("  ✓ Reference protein ends with a stop codon")
                     else:
-                        print("  ⚠ WT protein does not end with a stop codon")
+                        print("  ⚠ Reference protein does not end with a stop codon")
 
             # CDS+3'UTR sequence used for applying the variant
             mut_cds_with_utr = self.get_cds_sequence(found_id, include_utr=True)
             if verbose:
-                print(f"  Mutant CDS+3UTR length: {len(mut_cds_with_utr)} bp")
+                print(f"  Alternative CDS+3'UTR length: {len(mut_cds_with_utr)} bp")
 
             mut_cds_full, _, _, _ = self.apply_variant_to_sequence(mut_cds_with_utr, hgvs)
             if verbose:
-                print(f"  Mutant CDS+3UTR length (after variant): {len(mut_cds_full)} bp")
+                print(f"  Alternative CDS+3'UTR length (after variant): {len(mut_cds_full)} bp")
 
-            # translate the mutant sequence
+            # translate the alternative sequence
             mut_protein, mut_cds_translated = self.translator.translate(mut_cds_full)
             if verbose:
-                print(f"  Mutant protein length: {len(mut_protein)} aa")
+                print(f"  Alternative protein length: {len(mut_protein)} aa")
                 if len(mut_protein) > 0:
-                    print(f"  Mutant protein first 30aa: {mut_protein[:30]}")
+                    print(f"  Alternative protein first 30aa: {mut_protein[:30]}")
                     if len(mut_protein) > 30:
-                        print(f"  Mutant protein last 30aa: {mut_protein[-30:]}")
+                        print(f"  Alternative protein last 30aa: {mut_protein[-30:]}")
 
             nmd_class = self.classify_nmd(found_id, wt_protein, mut_protein,
                                           wt_cds_full, mut_cds_full, hgvs)
@@ -1590,7 +1674,7 @@ class HGVSConverter:
             # be predicted at the protein level (HGVS: p.Met1?); no protein
             # initiation means no NMD substrate. Judge by whether the variant
             # actually alters reference CDS nucleotides 1..3:
-            # - a no-op change leaves the mutated CDS+3'UTR identical;
+            # - a no-op change leaves the alternative CDS+3'UTR identical;
             # - del deletes start-codon bases (even a tandem ATG deletion
             #   removes the annotated start codon);
             # - delins/substitution must also change the first codon;
@@ -1620,11 +1704,14 @@ class HGVSConverter:
                 hgvsp = f"p.{first_aa}1?"
                 nmd_class = 'Express'
             else:
+                stop_relation, _, _, _ = self._stop_relation(
+                    found_id, hgvs, wt_protein, mut_protein, wt_cds_full)
+                stop_premature = (stop_relation == 'premature')
                 hgvsp = self.get_protein_change(wt_protein, mut_protein,
                                                 frameshift=self.is_frameshift_variant(hgvs),
                                                 affected_end=self._affected_end(hgvs),
                                                 cds_aa_len=len(wt_cds_full) // 3,
-                                                stop_premature=(nmd_class != 'Express'),
+                                                stop_premature=stop_premature,
                                                 ref_codon_range=ref_codon_range,
                                                 var_is_ins=var_is_ins,
                                                 var_is_dup=(vt == 'dup'))
@@ -1651,10 +1738,10 @@ class HGVSConverter:
                 "hgvsc": hgvs,
                 "hgvsp": hgvsp if hgvsp else "-",
                 "vcf_info": vcf_result,
-                "wildtype_cds": wt_cds_translated,
-                "wildtype_protein": wt_protein,
-                "mutant_cds": mut_cds_translated,
-                "mutant_protein": mut_protein,
+                "reference_cds": wt_cds_translated,
+                "reference_protein": wt_protein,
+                "alternative_cds": mut_cds_translated,
+                "alternative_protein": mut_protein,
                 "nmder": nmd_class
             }
         except Exception as e:
@@ -1752,8 +1839,10 @@ def main(argv=None):
             "Reference data auto-management:\n"
             "  Stored in the package's own data/ directory. At run time the\n"
             "  tool checks for the needed files and, if missing, asks whether\n"
-            "  to download them from the official sources\n"
-            "  (NM_*/NR_* -> RefSeq; everything else -> GENCODE v49).\n"
+            "  to download them from the official sources. --species selects\n"
+            "  the species: human (default) uses RefSeq GRCh38 for NM_*/NR_*\n"
+            "  and GENCODE v49 for everything else; mouse uses RefSeq GRCm39\n"
+            "  and GENCODE vM36.\n"
             "  --download skips the question; --gtf/--fasta point at existing\n"
             "  files (both required); --data-dir changes the location. The\n"
             "  first conversion of a new GTF builds a parse cache\n"
@@ -1762,7 +1851,7 @@ def main(argv=None):
             "Dependency: python package pyfaidx (pip install pyfaidx)")
     )
     parser.add_argument("hgvs", nargs="*",
-                        help="HGVS mutation description(s), e.g. NM_033486.3:c.1521G>T")
+                        help="HGVS variant description(s), e.g. NM_033486.3:c.1521G>T")
     parser.add_argument("--input", "-i", metavar="FILE",
                         help="file with HGVS entries, one per line ('#' = comment); "
                              "may be combined with positional HGVS arguments")
@@ -1770,6 +1859,12 @@ def main(argv=None):
                         help="output directory (default ./Result/nmdfs): each query gets "
                              "a subfolder named after the query; or a .json file "
                              "path for a single query")
+    parser.add_argument("--species", choices=("human", "mouse"), default="human",
+                        help="reference species (default: human). Mouse uses "
+                             "RefSeq GRCm39 for NM_*/NR_* transcripts and "
+                             "GENCODE vM36 for everything else; transcript "
+                             "IDs are species-specific (e.g. mouse Actb is "
+                             "NM_007393.5)")
     parser.add_argument("--gtf", help="GTF file path (with --fasta; overrides auto-download)")
     parser.add_argument("--fasta", help="genome FASTA path (with --gtf; overrides auto-download)")
     parser.add_argument("--data-dir", default=None,
@@ -1801,7 +1896,7 @@ def main(argv=None):
 
     data_dir = args.data_dir or _default_data_dir()
     refs = ensure_references(queries, data_dir, args.download,
-                             args.gtf, args.fasta)
+                             args.gtf, args.fasta, species=args.species)
 
     logger, log_file = setup_logger('nmdfs')
     total_start = time.time()
@@ -1810,14 +1905,24 @@ def main(argv=None):
     logger.info(f"Input: {args.input if args.input else ', '.join(queries)}")
     logger.info(f"Tasks: {len(queries)} HGVS quer{'y' if len(queries) == 1 else 'ies'}")
     if args.gtf or args.fasta:
-        ref_desc = f"custom (--gtf {args.gtf}, --fasta {args.fasta})"
+        ref_desc = f"custom ({args.species}, --gtf {args.gtf}, --fasta {args.fasta})"
     else:
-        ref_desc = "RefSeq GRCh38 (NM_*/NR_*), GENCODE v49 (everything else)"
+        sets = REFERENCE_SETS[args.species]
+        ref_desc = (f"RefSeq {sets['refseq']['assembly']} (NM_*/NR_*), "
+                    f"GENCODE {sets['gencode']['label'].split()[1]} "
+                    "(everything else)")
+    logger.info(f"Species: {args.species}")
     logger.info(f"Reference: {ref_desc}")
     logger.info(f"Output Directory: {args.output}")
     logger.info("-" * 50)
 
     cprint(f"\nStarting {len(queries)} task(s)...", 'warn')
+
+    species_note = ''
+    if args.species != 'human':
+        species_note = (f" in the {args.species} "
+                        f"({REFERENCE_SETS[args.species]['refseq']['assembly']}) "
+                        "annotation; use --species human for human transcripts")
 
     converters = {}
     results = []
@@ -1832,7 +1937,8 @@ def main(argv=None):
                 os.path.dirname(os.path.abspath(fasta)), '.cache')
             gtf_parser = GTFExonParser(gtf, cache_dir, args.force_reparse)
             fasta_reader = FastaReader(fasta)
-            converters[key] = HGVSConverter(gtf_parser, fasta_reader)
+            converters[key] = HGVSConverter(gtf_parser, fasta_reader,
+                                            species_note=species_note)
         logger.info("\n" + "-" * 50)
         logger.info(f"Task: '{hgvs}'")
         started = time.time()
